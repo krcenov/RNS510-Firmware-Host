@@ -4,5 +4,11 @@
 vdo.pwr.wrp.PowerWrapperImpl.getPwrMsg()I host
 vdo.pwr.wrp.PowerWrapperImpl.getStatesFromNative()[[Ljava/lang/String; host
 vdo.pwr.impl.svc.ipc.IPCMessageDispatcher.getIPCMessage()Lvdo/pwr/impl/svc/ipc/IPCMessage; host
+# the unit's native logger: messages that carry an exception's stack go to the log
+vdo.bsl.impl.svc.clog.NativeLoggerProxy.nativeLog(ILjava/lang/String;)V host
+vdo.bsl.impl.svc.clog.NativeLoggerProxy.nativeLog(ILjava/lang/String;Ljava/lang/String;)V host
+vdo.bsl.impl.svc.clog.NativeLoggerProxy.nativeLog(ILjava/lang/String;Ljava/lang/String;Ljava/lang/String;)V host
+# the media admin's folder reading (SD card, discs): fwstub.Media.readDir
+vdo.svc.media.dirscan.ContainerReader.readDir(Ljava/lang/String;)[B host
 # state queries the start-up waits on: the driver is there
 vdo.e60.drivesupport.cddvd.DriveJNIWrapper.isStarted()Z true

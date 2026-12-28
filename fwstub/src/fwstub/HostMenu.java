@@ -29,6 +29,8 @@ import java.util.concurrent.Executors;
  *   distance    km | miles                              (/system/settings DistanceUnit)
  *   temperature C | F                                   (/system/settings TemperatureUnit)
  *   language    de | en-gb | fr | ...                   (/system/settings Language)
+ *   sd          the folder standing for the SD card      (fwstub.Media)
+ *   disc        the folder standing for a data disc      (fwstub.Media; unset: the drive empty)
  */
 final class HostMenu {
     private HostMenu() {}
@@ -93,6 +95,10 @@ final class HostMenu {
         applyString("system/settings", "TemperatureUnit", SETTINGS.getProperty("temperature"));
         String language = SETTINGS.getProperty("language");
         if (language != null) applyLanguage(language);
+        String sd = SETTINGS.getProperty("sd");
+        if (sd != null && new java.io.File(sd).isDirectory()) Media.insertSd(sd);
+        String disc = SETTINGS.getProperty("disc");
+        Media.insertDisc(disc != null && new java.io.File(disc).isDirectory() ? disc : null);
     }
 
     /** The HMI's language: the registry value, which LabelManager reads at run-up; then its
@@ -282,10 +288,57 @@ final class HostMenu {
         temperatures.add(choice(temperature, temperatures, "Fahrenheit", "temperature", "F", () -> applyString("system/settings", "TemperatureUnit", "F")));
         car.add(temperature);
         bar.add(car);
+
+        Menu media = new Menu("Media");
+        java.awt.MenuItem sdInsert = new java.awt.MenuItem("Insert SD card (folder)...");
+        sdInsert.addActionListener(e -> {
+            String folder = chooseFolder("Folder to use as the SD card", SETTINGS.getProperty("sd"));
+            if (folder == null) return;
+            Agent.note("host: menu", "SD card " + folder);
+            SETTINGS.setProperty("sd", folder);
+            save();
+            APPLY.execute(() -> Media.insertSd(folder));
+        });
+        media.add(sdInsert);
+        java.awt.MenuItem sdEject = new java.awt.MenuItem("Eject SD card");
+        sdEject.addActionListener(e -> {
+            Agent.note("host: menu", "SD card ejected");
+            SETTINGS.remove("sd");
+            save();
+            APPLY.execute(Media::ejectSd);
+        });
+        media.add(sdEject);
+        media.addSeparator();
+        java.awt.MenuItem discInsert = new java.awt.MenuItem("Insert disc (folder)...");
+        discInsert.addActionListener(e -> {
+            String folder = chooseFolder("Folder to use as the disc", SETTINGS.getProperty("disc"));
+            if (folder == null) return;
+            Agent.note("host: menu", "disc " + folder);
+            SETTINGS.setProperty("disc", folder);
+            save();
+            APPLY.execute(() -> Media.insertDisc(folder));
+        });
+        media.add(discInsert);
+        java.awt.MenuItem discEject = new java.awt.MenuItem("Eject disc");
+        discEject.addActionListener(e -> {
+            Agent.note("host: menu", "disc ejected");
+            SETTINGS.remove("disc");
+            save();
+            APPLY.execute(() -> Media.insertDisc(null));
+        });
+        media.add(discEject);
+        bar.add(media);
         return bar;
     }
 
     static MenuBar bar;   // the window's menu bar, once made
+
+    static String chooseFolder(String title, String start) {
+        javax.swing.JFileChooser chooser = new javax.swing.JFileChooser(start);
+        chooser.setDialogTitle(title);
+        chooser.setFileSelectionMode(javax.swing.JFileChooser.DIRECTORIES_ONLY);
+        return chooser.showOpenDialog(null) == javax.swing.JFileChooser.APPROVE_OPTION ? chooser.getSelectedFile().getAbsolutePath() : null;
+    }
 
     /** A key-file line "menu Coding/Language/English": that item picked, as by a click. */
     static void pick(String path) {
@@ -295,8 +348,13 @@ final class HostMenu {
             if (bar != null)
                 for (int i = 0; i < bar.getMenuCount() && found == null; i++)
                     found = find(bar.getMenu(i), parts, 0);
-            if (!(found instanceof CheckboxMenuItem)) {
+            if (found == null || found instanceof Menu) {
                 Agent.note("host: menu " + path, "no such item");
+                return;
+            }
+            if (!(found instanceof CheckboxMenuItem)) {           // a plain item: its action
+                java.awt.event.ActionEvent ev = new java.awt.event.ActionEvent(found, java.awt.event.ActionEvent.ACTION_PERFORMED, found.getActionCommand());
+                for (java.awt.event.ActionListener l : found.getActionListeners()) l.actionPerformed(ev);
                 return;
             }
             CheckboxMenuItem item = (CheckboxMenuItem) found;

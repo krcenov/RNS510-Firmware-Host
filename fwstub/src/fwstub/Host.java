@@ -211,9 +211,10 @@ public class Host implements Function<Object[], Object> {
      * missing id from the configuration named after the source and saves the registry: the media
      * player reads its sources while the firmware starts, so they take effect from the next start.
      */
-    /** Sources played from a drive (the DVD drive, the hard disk, the SD cards): without the
-     *  drive behind them their source objects fail -- the source manager stops at MP3's
-     *  mount points -- so they keep no id here. */
+    /** Sources played from a drive (the DVD drive, the hard disk, the SD cards): their source
+     *  objects need the media player's drives (getDriveWrapper), which it builds from the
+     *  unit's native media layer; without them the source manager's start fails, so they keep
+     *  no id here. */
     static final java.util.Set<String> DRIVE_SOURCES = java.util.Set.of("CDPlayer", "CDCPlayer", "DVDVideo", "MP3");
 
     static void mediaSourceIds() {
@@ -431,6 +432,12 @@ public class Host implements Function<Object[], Object> {
                         if (k.startsWith("registry-dump ")) registryDump(k.trim().substring(14).trim());
                         else if (k.trim().equals("ui-dump")) uiDump();
                         else if (k.startsWith("menu ")) HostMenu.pick(k.trim().substring(5).trim());
+                        else if (k.startsWith("service ")) {
+                            String n = k.trim().substring(8).trim();
+                            Object svc = null;
+                            try { svc = service(n); } catch (Throwable x) { svc = x; }
+                            Agent.note("host: service " + n, svc == null ? "not registered" : String.valueOf(svc.getClass().getName()));
+                        }
                         else if (k.startsWith("registry-remove ")) registryRemove(k.trim().split("\\s+", 3));
                         else if (k.startsWith("registry ") || k.startsWith("registry-int ")) registry(k.trim().split("\\s+", 4));
                         else hardKey(k.trim());
@@ -559,6 +566,20 @@ public class Host implements Function<Object[], Object> {
         }
     }
 
+    /**
+     * The firmware's logger hands its messages to the unit's native logger, which isn't here:
+     * those with an exception (a stack trace among the texts, e.g. the thread pool's
+     * "EXCEPTION IN THREAD POOL") are printed, so failures don't go unseen.
+     */
+    static void nativeLog(Object[] a) {
+        boolean stack = false;
+        for (int i = 3; i < a.length; i++) stack |= a[i] instanceof String && ((String) a[i]).contains("\tat ");
+        if (!stack) return;
+        StringBuilder b = new StringBuilder("[native log ").append(a[2]).append(']');
+        for (int i = 3; i < a.length; i++) b.append(' ').append(a[i]);
+        System.err.println(b);
+    }
+
     /** Bridge key of the firmware's getLocationOnScreen() calls (rewritten by the agent). */
     static final String SCREEN_LOCATION = "fwstub.locationOnScreen";
 
@@ -581,6 +602,13 @@ public class Host implements Function<Object[], Object> {
         switch (key) {
             case SCREEN_LOCATION:
                 return screenLocation((java.awt.Component) a[1]);
+            case "vdo.bsl.impl.svc.clog.NativeLoggerProxy.nativeLog(ILjava/lang/String;)V":
+            case "vdo.bsl.impl.svc.clog.NativeLoggerProxy.nativeLog(ILjava/lang/String;Ljava/lang/String;)V":
+            case "vdo.bsl.impl.svc.clog.NativeLoggerProxy.nativeLog(ILjava/lang/String;Ljava/lang/String;Ljava/lang/String;)V":
+                nativeLog(a);
+                return null;
+            case "vdo.svc.media.dirscan.ContainerReader.readDir(Ljava/lang/String;)[B":
+                return Media.readDir((String) a[2]);
             case "vdo.pwr.wrp.PowerWrapperImpl.getPwrMsg()I":
                 return take(PWR);
             case "vdo.pwr.wrp.PowerWrapperImpl.getStatesFromNative()[[Ljava/lang/String;":

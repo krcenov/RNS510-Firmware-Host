@@ -10,7 +10,7 @@ import java.security.*;
 /**
  * Everything allowed except leaving the sandbox: files are written or
  * deleted only under the sandbox drive, sockets only on this machine, no
- * programs started, the policy and security manager stay. Grants no static
+ * programs started (but by the host's own code), the policy and security manager stay. Grants no static
  * permissions, so every check comes here.
  */
 public class SandboxPolicy extends Policy {
@@ -28,7 +28,9 @@ public class SandboxPolicy extends Policy {
     public boolean implies(ProtectionDomain pd, Permission p) {
         if (p instanceof FilePermission) {
             String a = p.getActions();
-            if (a.contains("execute")) return false;
+            // programs: only the host's own code (fwstub.jar) runs any (Media: the SD card's
+            // junction); a firmware frame on the stack still denies it
+            if (a.contains("execute")) return isHost(pd);
             if (a.contains("write") || a.contains("delete")) return inside(p.getName());
             return true;
         }
@@ -46,10 +48,17 @@ public class SandboxPolicy extends Policy {
         return true;
     }
 
+    static final java.net.URL HOST = SandboxPolicy.class.getProtectionDomain().getCodeSource().getLocation();
+
+    static boolean isHost(ProtectionDomain pd) {
+        return pd != null && pd.getCodeSource() != null && HOST != null && HOST.equals(pd.getCodeSource().getLocation());
+    }
+
     boolean inside(String path) {
         if (path.equals("<<ALL FILES>>")) return false;
+        // ".." resolved first: the firmware writes e.g. \\tffs0\\data\\..\\prsdata\\...
         String abs = new File(path.replace("/-", "").replace("\\-", "").replace("/*", "").replace("\\*", ""))
-                .getAbsolutePath().toUpperCase();
+                .toPath().toAbsolutePath().normalize().toString().toUpperCase();
         return abs.startsWith(root) && !abs.contains("..");
     }
 }

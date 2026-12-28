@@ -297,6 +297,26 @@ public class Agent implements ClassFileTransformer {
                                     d = "(Ljava/awt/Font;)Ljava/awt/FontMetrics;";
                                 }
                             }
+                            // The media application's disc list asks the DVD source whether a disc is in
+                            // (CdListController: m_dvdSource.isMediaAvailable()); without the disc sources
+                            // (Host.DRIVE_SOURCES) that source is null and the call threw -- inside the
+                            // source manager's "media analysis finished", so the media screens stayed on
+                            // "System wird gestartet". No source: no disc.
+                            if (version < 50 && name.startsWith("vdo/rns/app/mda/impl/hmi/CdListController") && n.equals("isMediaAvailable")
+                                && owner.equals("vdo/rns/app/smg/SourceInterface") && d.equals("()Z")) {
+                                changed[0] = true;
+                                jdk.internal.org.objectweb.asm.Label call = new jdk.internal.org.objectweb.asm.Label(),
+                                                                    done = new jdk.internal.org.objectweb.asm.Label();
+                                super.visitInsn(Opcodes.DUP);
+                                super.visitJumpInsn(Opcodes.IFNONNULL, call);
+                                super.visitInsn(Opcodes.POP);
+                                super.visitInsn(Opcodes.ICONST_0);
+                                super.visitJumpInsn(Opcodes.GOTO, done);
+                                super.visitLabel(call);
+                                super.visitMethodInsn(op, owner, n, d, itf);
+                                super.visitLabel(done);
+                                return;
+                            }
                             // Servers: the firmware listens on all addresses (its HTTP server, the telnet
                             // console, the navigation diagnosis ports...); on a PC that opens them to the
                             // network and makes Windows' firewall ask. They listen on the loopback address:
