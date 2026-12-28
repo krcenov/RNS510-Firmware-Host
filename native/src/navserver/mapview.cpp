@@ -11,6 +11,7 @@
 #include <wincodec.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <fstream>
@@ -35,6 +36,22 @@ const MapScale kMapScales[] = {
     {50000000, "500 km", 4},
 };
 const int kMapScaleCount = static_cast<int>(sizeof kMapScales / sizeof kMapScales[0]);
+// yards (0.9144 m) and miles (1609.344 m): scale 1:n with n = the label's length in centimetres,
+// as in the metric table (1:5,000 is "50 m"); the same road layers step for step
+const MapScale kMapScalesImperial[] = {
+    {4572, "50 yd", 0},      {9144, "100 yd", 0},     {18288, "200 yd", 0},    {45720, "500 yd", 1},
+    {160934, "1 mi", 1},     {321869, "2 mi", 2},     {804672, "5 mi", 3},     {1609344, "10 mi", 3},
+    {3218688, "20 mi", 4},   {8046720, "50 mi", 4},   {16093440, "100 mi", 4}, {32186880, "200 mi", 4},
+    {48280320, "300 mi", 4},
+};
+static_assert(sizeof kMapScalesImperial / sizeof kMapScalesImperial[0] == sizeof kMapScales / sizeof kMapScales[0],
+              "one imperial step per metric step");
+namespace {
+std::atomic<bool> g_imperial{false};
+}
+void set_imperial_scales(bool imperial) { g_imperial = imperial; }
+bool imperial_scales() { return g_imperial; }
+const MapScale* map_scales() { return g_imperial ? kMapScalesImperial : kMapScales; }
 
 MapLayer g_map;
 
@@ -1048,9 +1065,10 @@ void Renderer::draw_view(ID2D1DeviceContext* dc, const ViewState& v, RECT screen
     const float x0 = static_cast<float>(v.left - screen.left), y0 = static_cast<float>(v.top - screen.top);
     const float w = static_cast<float>(v.right - v.left), h = static_cast<float>(v.bottom - v.top);
     const int step = std::max(0, std::min(kMapScaleCount - 1, v.scale));
-    f.mpp = kMapScales[step].denominator * kScreenHeightM / 480.0;   // metres per pixel
-    f.layer = kMapScales[step].layer;
-    f.denominator = kMapScales[step].denominator;
+    const MapScale& sc = map_scales()[step];
+    f.mpp = sc.denominator * kScreenHeightM / 480.0;   // metres per pixel
+    f.layer = sc.layer;
+    f.denominator = sc.denominator;
     double heading;
     {
         std::lock_guard<std::mutex> lock(g.m);

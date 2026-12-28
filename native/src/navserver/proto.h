@@ -97,6 +97,13 @@ public:
     // The request with this id among the message packages `packages` (the port's).
     const Type* request(int32_t id, const std::vector<std::string>& packages) const;
     const Exchange* exchange(const std::string& request, int32_t handle) const;
+    // A port type's versions in the user's firmware (its client checks the interface version
+    // in the connection ack); null when the table doesn't name it.
+    struct PortVersion { int32_t interface_version = 0, functional = 0, correction = 0; };
+    const PortVersion* port(const std::string& port_type) const {
+        auto it = ports_.find(port_type);
+        return it == ports_.end() ? nullptr : &it->second;
+    }
     int32_t enum_id(const std::string& enum_type, const std::string& constant) const;
     std::string enum_name(const std::string& enum_type, int32_t id) const;
 
@@ -118,6 +125,7 @@ private:
     std::map<int32_t, std::vector<std::string>> messages_;   // message id -> classes (ids repeat across ports)
     std::map<std::string, std::map<std::string, int32_t>> enums_;
     std::map<std::string, Exchange> exchanges_;              // request -> response
+    std::map<std::string, PortVersion> ports_;               // port type (simple name) -> versions
     std::map<std::pair<std::string, int32_t>, Exchange> exchanges_at_;
 };
 

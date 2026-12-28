@@ -28,6 +28,13 @@ struct MapScale {
 };
 extern const MapScale kMapScales[];
 extern const int kMapScaleCount;
+// The same steps in yards and miles (the disc has only the metric table): the HMI's distance
+// unit set to miles asks for these (SetScaleUnitReq MAP_SCALE_UNIT_IMPERIAL).
+extern const MapScale kMapScalesImperial[];
+void set_imperial_scales(bool imperial);
+bool imperial_scales();
+// The zoom steps in use (metric or imperial), kMapScaleCount of them.
+const MapScale* map_scales();
 
 struct ViewState {
     int32_t handle = 0;                                 // the view's engine handle

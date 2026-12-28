@@ -1129,6 +1129,9 @@ const std::map<std::string, Handler>& handlers() {
         // fetch them again (MapConfigZoomTableControlAdapter builds the zoom button's table from them)
         {"SetScaleUnitReq",
          [](const Request& r) {
+             // the steps change in place (same count, same layers); the HMI fetches them again
+             // and sets its scale, which redraws the map
+             set_imperial_scales(r.fields.str_of("scaleUnit") == "MAP_SCALE_UNIT_IMPERIAL");
              int32_t handle = r.handle;
              std::thread([handle] {
                  std::this_thread::sleep_for(std::chrono::milliseconds(20));
@@ -1168,12 +1171,14 @@ const std::map<std::string, Handler>& handlers() {
         {"GetPossibleScalesReq",
          [](const Request&) {
              std::vector<Value> d;
+             const MapScale* scales = map_scales();
              for (int k = 0; k < kMapScaleCount; ++k)
-                 d.push_back(O("MapScaleDescription", {{"scaleMetric", I(kMapScales[k].denominator / 100)},
-                                                       {"scaleLabel", S(kMapScales[k].label)},
-                                                       {"scaleFactor", R(static_cast<double>(kMapScales[k].denominator))},
+                 d.push_back(O("MapScaleDescription", {{"scaleMetric", I(scales[k].denominator / 100)},
+                                                       {"scaleLabel", S(scales[k].label)},
+                                                       {"scaleFactor", R(static_cast<double>(scales[k].denominator))},
                                                        {"zoomStep", B(true)}}));
-             return O("GetPossibleScalesRsp", {{"scales", O("MapScaleInfo", {{"scaleUnit", E("MAP_SCALE_UNIT_METRIC")}, {"scaleDescription", A(d)}})}});
+             const char* unit = imperial_scales() ? "MAP_SCALE_UNIT_IMPERIAL" : "MAP_SCALE_UNIT_METRIC";
+             return O("GetPossibleScalesRsp", {{"scales", O("MapScaleInfo", {{"scaleUnit", E(unit)}, {"scaleDescription", A(d)}})}});
          }},
         {"SetScaleReq",
          [](const Request& r) {
@@ -1542,7 +1547,12 @@ void serve_client(SOCKET c, const Service* svc, int conn) {
     session->socket = c;
     session->svc = svc;
     session->conn = conn;
-    logf("[%s:%d #%d] connected, sending ack (interface version %d)\n", svc->name, svc->port, conn, svc->interface_version);
+    // the versions of the user's firmware (P lines of the protocol table), else 6276's
+    Protocol::PortVersion version;
+    version.interface_version = svc->interface_version;
+    if (const Protocol::PortVersion* v = g_proto.port(svc->name)) version = *v;
+    logf("[%s:%d #%d] connected, sending ack (interface version %d.%d.%d)\n", svc->name, svc->port, conn,
+         version.interface_version, version.functional, version.correction);
     {
         Writer w;
         w.i32(kMsgConnectionAck);
@@ -1550,9 +1560,9 @@ void serve_client(SOCKET c, const Service* svc, int conn) {
         w.i32(0);
         w.i32(0);
         w.u8(1);   // connection accepted
-        w.i32(svc->interface_version);
-        w.i32(0);
-        w.i32(0);
+        w.i32(version.interface_version);
+        w.i32(version.functional);
+        w.i32(version.correction);
         session->send(w);
     }
     uint8_t head[8];

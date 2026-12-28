@@ -10,8 +10,9 @@
 // with file dialogs (--choose asks again).
 //
 // The program carries the rest (a Java runtime, the fwstub agent, navserver, the native core
-// and the host's sandbox files) appended to the exe, and unpacks it once to
-// %LOCALAPPDATA%\RNS510FirmwareHost\app\<id>. Each firmware gets its own sandbox -- the unit's
+// and the host's sandbox files) appended to the exe, and unpacks it once per version to
+// %LOCALAPPDATA%\RNS510FirmwareHost\app (always that folder, so Windows' firewall remembers
+// its programs). Each firmware gets its own sandbox -- the unit's
 // flash, written from the disc's HMI image once and then kept, as the firmware writes its
 // settings there -- %LOCALAPPDATA%\RNS510FirmwareHost\firmware\<id>. The mixer and scheduler
 // files of the multimedia layer, which firmware after 2680 doesn't carry, come from an older
@@ -98,9 +99,76 @@ void say(const char* fmt, ...) {
     if (g_log != INVALID_HANDLE_VALUE) WriteFile(g_log, buf, n, &w, nullptr);
 }
 
+// A small window with the current step, while the program's files, the unit's flash and the
+// engine are prepared (first start: some seconds); closed when the firmware's window shows.
+class Progress {
+public:
+    void show() {
+        if (!g_dialogs || thread_) return;
+        ready_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        thread_ = CreateThread(nullptr, 0, &Progress::run, this, 0, nullptr);
+        WaitForSingleObject(ready_, 5000);
+    }
+    void step(const wchar_t* text) {
+        if (label_) SendMessageW(label_, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(text));
+    }
+    void close() {
+        if (window_) PostMessageW(window_, WM_CLOSE, 0, 0);
+        if (thread_) WaitForSingleObject(thread_, 2000);
+        window_ = label_ = nullptr;
+    }
+
+private:
+    static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
+        if (m == WM_DESTROY) { PostQuitMessage(0); return 0; }
+        return DefWindowProcW(h, m, w, l);
+    }
+    static DWORD WINAPI run(void* self) {
+        Progress* p = static_cast<Progress*>(self);
+        WNDCLASSW wc{};
+        wc.lpfnWndProc = proc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+        wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+        wc.lpszClassName = L"RNS510HostProgress";
+        RegisterClassW(&wc);
+        const int w = 460, h = 120;
+        p->window_ = CreateWindowExW(0, wc.lpszClassName, kTitle, WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+                                     (GetSystemMetrics(SM_CXSCREEN) - w) / 2, (GetSystemMetrics(SM_CYSCREEN) - h) / 2, w, h,
+                                     nullptr, nullptr, wc.hInstance, nullptr);
+        p->label_ = CreateWindowExW(0, L"STATIC", L"Starting...", WS_CHILD | WS_VISIBLE | SS_LEFT, 20, 25, w - 40, 40,
+                                    p->window_, nullptr, wc.hInstance, nullptr);
+        SendMessageW(p->label_, WM_SETFONT, reinterpret_cast<WPARAM>(GetStockObject(DEFAULT_GUI_FONT)), TRUE);
+        SetEvent(p->ready_);
+        MSG msg;
+        while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        return 0;
+    }
+    HANDLE thread_ = nullptr, ready_ = nullptr;
+    HWND window_ = nullptr, label_ = nullptr;
+};
+Progress g_progress;
+
+// Whether a process shows a window yet.
+bool has_window(DWORD pid) {
+    struct Find { DWORD pid; bool found; } f{pid, false};
+    EnumWindows([](HWND h, LPARAM l) -> BOOL {
+        Find* f = reinterpret_cast<Find*>(l);
+        DWORD p = 0;
+        GetWindowThreadProcessId(h, &p);
+        if (p == f->pid && IsWindowVisible(h)) { f->found = true; return FALSE; }
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&f));
+    return f.found;
+}
+
 [[noreturn]] void fail(const std::string& message) {
     say("error: %s", message.c_str());
     clean_up();
+    g_progress.close();
     if (g_dialogs) MessageBoxW(nullptr, wide(message).c_str(), kTitle, MB_OK | MB_ICONERROR);
     ExitProcess(1);
 }
@@ -316,10 +384,15 @@ std::wstring unpack_app(const std::wstring& root) {
     uint64_t start = le64(end), hash = le64(end + 8);
     char id[17];
     snprintf(id, sizeof id, "%016llx", static_cast<unsigned long long>(hash));
-    std::wstring dir = root + L"\\app\\" + wide(id);
-    if (is_dir(dir)) return dir;
+    // always the same folder: Windows' firewall remembers its answer per program path, so
+    // java.exe and navserver.exe keep theirs from version to version
+    std::wstring dir = root + L"\\app", stamp = dir + L"\\version.id";
+    std::string have = read_text(stamp);
+    if (is_dir(dir) && have == id) return dir;
     say("unpacking the program files to %s", utf8(dir).c_str());
-    std::wstring tmp = dir + L".part";
+    g_progress.step(L"Unpacking the program (first start only)...");
+    std::wstring tmp = root + L"\\app.part";
+    remove_tree(tmp);
     make_dirs(tmp);
     const uint8_t* p = exe.data() + start;
     std::vector<uint8_t> out;
@@ -346,18 +419,10 @@ std::wstring unpack_app(const std::wstring& root) {
         if (!write_file(path, out.data(), out.size())) fail("can't write " + utf8(path));
         p += csize;
     }
-    if (!MoveFileW(tmp.c_str(), dir.c_str()) && !is_dir(dir)) fail("can't create " + utf8(dir));
-    // earlier versions' files (one launcher runs at a time)
-    WIN32_FIND_DATAW fd;
-    HANDLE h = FindFirstFileW((root + L"\\app\\*").c_str(), &fd);
-    if (h != INVALID_HANDLE_VALUE) {
-        do {
-            std::wstring n = fd.cFileName;
-            if (n != L"." && n != L".." && n != wide(id) && (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
-                remove_tree(root + L"\\app\\" + n);
-        } while (FindNextFileW(h, &fd));
-        FindClose(h);
-    }
+    if (!write_file(tmp + L"\\version.id", id, strlen(id))) fail("can't write " + utf8(tmp));
+    // the earlier version out, this one in (one launcher runs at a time)
+    remove_tree(dir);
+    if (!MoveFileW(tmp.c_str(), dir.c_str())) fail("can't create " + utf8(dir));
     return dir;
 }
 
@@ -547,6 +612,8 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     if (!o.mixer.empty()) settings["mixer"] = utf8(full(o.mixer));
     write_ini(ini, settings);
 
+    g_progress.show();
+    g_progress.step(L"Preparing...");
     std::wstring app = unpack_app(root);
 
     Hmi hmi;
@@ -562,6 +629,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     while (!have.empty() && (have.back() == '\n' || have.back() == '\r')) have.pop_back();
     if (have != id) {
         say("writing the unit's flash from the HMI image");
+        g_progress.step(L"Writing the unit's flash from the firmware disc (once per firmware)...");
         for (const auto& e : hmi.entries)
             if (!hmi.extract(e, sandbox)) fail("can't write " + e.path + " in " + utf8(sandbox));
         std::string s = id + "\n";
@@ -584,6 +652,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
             write_ini(ini, settings);
         }
         if (!o.mixer.empty()) {
+            g_progress.step(L"Taking the sound mixer files from the older firmware...");
             Hmi older;
             if (!older.open(full(o.mixer), error)) fail(error);
             int found = 0;
@@ -645,6 +714,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     write_pid(sandbox + L"\\launcher.pid", GetCurrentProcessId());
 
     // the protocol table and the AHA control list, from the firmware's jars
+    g_progress.step(L"Reading the firmware's navigation interface...");
     HANDLE setup = start(java,
                          {L"--add-exports", L"java.base/jdk.internal.org.objectweb.asm=ALL-UNNAMED", L"--add-exports",
                           L"java.base/jdk.internal.org.objectweb.asm.tree=ALL-UNNAMED", L"-cp", R + L"fwstub.jar",
@@ -657,6 +727,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     if (code != 0) fail("fwstub.Setup failed:\n" + tail(read_text(sandbox + L"\\setup.log"), 1500));
 
     // navserver on the map disc
+    g_progress.step(L"Starting the navigation engine on the map disc...");
     DWORD nav_pid = 0;
     std::wstring nav_log = sandbox + L"\\navserver.log";
     DeleteFileW(nav_log.c_str());
@@ -693,6 +764,10 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
                        R + L"tffs0\\data", log, &jvm_pid);
     write_pid(sandbox + L"\\jvm.pid", jvm_pid);
     say("firmware started (log %s)", utf8(log).c_str());
+    g_progress.step(L"Starting the firmware...");
+    for (int i = 0; i < 1200 && !has_window(jvm_pid); i++)
+        if (WaitForSingleObject(jvm, 100) == WAIT_OBJECT_0) break;
+    g_progress.close();
 
     WaitForSingleObject(jvm, INFINITE);
     GetExitCodeProcess(jvm, &code);

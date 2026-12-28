@@ -153,6 +153,11 @@ bool Protocol::load(const char* path, std::string& error) {
             if (t.class_id >= 0) class_ids_[t.class_id] = t.name;
             if (head == "M") messages_[t.message_id].push_back(t.name);
             types_[t.name] = std::move(t);
+        } else if (head == "P") {
+            std::string name;
+            PortVersion v;
+            in >> name >> v.interface_version >> v.functional >> v.correction;
+            ports_[name] = v;
         } else if (head == "E") {
             std::string name, c;
             in >> name;

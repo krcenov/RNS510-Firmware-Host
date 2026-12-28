@@ -108,6 +108,11 @@ public class Agent implements ClassFileTransformer {
 
                 @Override
                 public MethodVisitor visitMethod(int acc, String mname, String desc, String sig, String[] exc) {
+                    if (name.equals(XML_CONFIGURATION) && (mname.equals("getPid") || mname.equals("getProperties")) && version < 50) {
+                        changed[0] = true;
+                        xmlConfigurationBody(super.visitMethod(acc, mname, desc, sig, exc), mname);
+                        return null;
+                    }
                     if ((acc & Opcodes.ACC_NATIVE) != 0) {
                         changed[0] = true;
                         MethodVisitor mv = super.visitMethod(acc & ~Opcodes.ACC_NATIVE, mname, desc, sig, exc);
@@ -121,12 +126,40 @@ public class Agent implements ClassFileTransformer {
                     boolean trace = TRACE.stream().anyMatch(full::startsWith);
                     if (trace) changed[0] = true;
                     final boolean isStatic = (acc & Opcodes.ACC_STATIC) != 0;
+                    // SETUP -> Display -> Day / Night: the dimming application writes the choice
+                    // (HMIDayNight) and DayNight through a /system/settings node it took at start. The
+                    // registry closes its database at the first run-up and opens it again
+                    // (RegistryPolicyManager.runUp), so that node's tree is closed and the writes threw
+                    // ("The properties tree has been closed"): the choice was lost. Both writes take the
+                    // node afresh, and a write that still fails is printed and the setting goes on
+                    // (the host derives DayNight from the choice, HostMenu.applyDayNight).
+                    final boolean guarded = name.equals("vdo/rns/app/dimming/std/Dimming")
+                                            && (mname.equals("storeDayNightToRegistry") || mname.equals("storeHMIDayNightToRegistry"))
+                                            && desc.equals("(I)V") && version < 50;
+                    final jdk.internal.org.objectweb.asm.Label gStart = new jdk.internal.org.objectweb.asm.Label(),
+                                                              gEnd = new jdk.internal.org.objectweb.asm.Label(),
+                                                              gHandler = new jdk.internal.org.objectweb.asm.Label();
+                    if (guarded) changed[0] = true;
                     return new MethodVisitor(Opcodes.ASM9, mv) {
                         boolean screenCalls;   // a getLocationOnScreen() call rewritten (more stack)
                         boolean fontCalls;     // a getFontMetrics() call rewritten
+                        boolean serverCalls;   // a ServerSocket bound to the loopback address
                         @Override
                         public void visitCode() {
                             super.visitCode();
+                            if (guarded) {
+                                super.visitTryCatchBlock(gStart, gEnd, gHandler, "java/lang/Throwable");
+                                super.visitLabel(gStart);
+                                // this.m_regNodeDayNight = this.m_registry.getSystemRegistry().getNode("/system/settings")
+                                String svc = "vdo/bsl/svc/reg/RegistryService", node = "vdo/bsl/svc/reg/RegistryNode";
+                                super.visitVarInsn(Opcodes.ALOAD, 0);
+                                super.visitVarInsn(Opcodes.ALOAD, 0);
+                                super.visitFieldInsn(Opcodes.GETFIELD, name, "m_registry", "L" + svc + ";");
+                                super.visitMethodInsn(Opcodes.INVOKEINTERFACE, svc, "getSystemRegistry", "()L" + node + ";", true);
+                                super.visitLdcInsn("/system/settings");
+                                super.visitMethodInsn(Opcodes.INVOKEINTERFACE, node, "getNode", "(Ljava/lang/String;)L" + node + ";", true);
+                                super.visitFieldInsn(Opcodes.PUTFIELD, name, "m_regNodeDayNight", "L" + node + ";");
+                            }
                             if (trace) {      // System.err.println("TRACE owner.name(args...)") at entry
                                 super.visitFieldInsn(Opcodes.GETSTATIC, "java/lang/System", "err", "Ljava/io/PrintStream;");
                                 super.visitTypeInsn(Opcodes.NEW, "java/lang/StringBuilder");
@@ -162,12 +195,22 @@ public class Agent implements ClassFileTransformer {
 
                         @Override
                         public void visitMaxs(int st, int loc) {
-                            int more = (rules ? 2 : 0) + (screenCalls ? 5 : 0) + (fontCalls ? 1 : 0);
+                            if (guarded) {
+                                super.visitLabel(gEnd);
+                                super.visitLabel(gHandler);
+                                super.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/lang/Throwable", "printStackTrace", "()V", false);
+                                super.visitInsn(Opcodes.RETURN);
+                            }
+                            int more = (rules ? 2 : 0) + (screenCalls ? 5 : 0) + (fontCalls ? 1 : 0) + (guarded ? 3 : 0) + (serverCalls ? 2 : 0);
                             super.visitMaxs(Math.max(trace ? 6 : 0, st + more), loc);
                         }
 
                         @Override
                         public void visitLdcInsn(Object v) {
+                            if ("service.pid".equals(v) && name.equals("vdo/rio/tools/cm/XMLConfigurationAdminImpl")) {
+                                changed[0] = true;   // a factory configuration is found by its XML pid (below)
+                                v = XML_PID;
+                            }
                             if ("os.name".equals(v) && !REAL_OS.contains(name)) {   // the firmware sees the unit's OS
                                 changed[0] = true;
                                 v = "fwstub.os.name";
@@ -254,6 +297,19 @@ public class Agent implements ClassFileTransformer {
                                     d = "(Ljava/awt/Font;)Ljava/awt/FontMetrics;";
                                 }
                             }
+                            // Servers: the firmware listens on all addresses (its HTTP server, the telnet
+                            // console, the navigation diagnosis ports...); on a PC that opens them to the
+                            // network and makes Windows' firewall ask. They listen on the loopback address:
+                            // new ServerSocket(port[, backlog]) -> new ServerSocket(port, backlog, loopback).
+                            if (op == Opcodes.INVOKESPECIAL && owner.equals("java/net/ServerSocket") && n.equals("<init>")
+                                && (d.equals("(I)V") || d.equals("(II)V")) && !name.startsWith("fwstub/")) {
+                                changed[0] = true;
+                                serverCalls = true;
+                                if (d.equals("(I)V")) super.visitIntInsn(Opcodes.BIPUSH, 50);   // the default backlog
+                                super.visitMethodInsn(Opcodes.INVOKESTATIC, "java/net/InetAddress", "getLoopbackAddress", "()Ljava/net/InetAddress;", false);
+                                super.visitMethodInsn(op, owner, n, "(IILjava/net/InetAddress;)V", itf);
+                                return;
+                            }
                             // Screen positions: on the unit the HMI's window is the display, so a component's
                             // location on screen is its place in the HMI. Here that window sits inside the
                             // bezel somewhere on the desktop; the map's Extras menu (a drop-down laid out
@@ -312,6 +368,66 @@ public class Agent implements ClassFileTransformer {
         }
         mv.visitMethodInsn(Opcodes.INVOKESTATIC, b[0], "valueOf", b[1], false);
     }
+    /**
+     * Factory configurations from XML (vdo.rio.tools.cm, e.g. the integration bundle's loader
+     * importing /tffs0/data/mmdb/*.xml at every start): the importer looks for an existing one
+     * by factory pid and the XML's pid as service.pid, but a factory configuration's service.pid
+     * is always the generated one (CM_GENERATED_PID_n), so every start made new ones -- and
+     * one without a pid matched them all and rewrote every copy. The configuration admin's
+     * database grew at each start (TELEPHONY_PARROT_csatmodem.xml: SerialMAC.PID). Here the
+     * XML pid ("-" when it has none) goes into the configuration as vdo.xml.pid and the
+     * importer looks for that.
+     */
+    static final String XML_CONFIGURATION = "vdo/rio/tools/cm/XMLConfiguration", XML_PID = "vdo.xml.pid";
+
+    static void xmlConfigurationBody(MethodVisitor mv, String method) {
+        String c = XML_CONFIGURATION, str = "Ljava/lang/String;";
+        jdk.internal.org.objectweb.asm.Label plain = new jdk.internal.org.objectweb.asm.Label(),
+                                            done = new jdk.internal.org.objectweb.asm.Label();
+        mv.visitCode();
+        mv.visitVarInsn(Opcodes.ALOAD, 0);
+        mv.visitFieldInsn(Opcodes.GETFIELD, c, "factoryPid", str);
+        mv.visitJumpInsn(Opcodes.IFNULL, plain);
+        if (method.equals("getPid")) {          // factoryPid != null: pid, or "-"
+            mv.visitVarInsn(Opcodes.ALOAD, 0);
+            mv.visitFieldInsn(Opcodes.GETFIELD, c, "pid", str);
+            mv.visitInsn(Opcodes.DUP);
+            mv.visitJumpInsn(Opcodes.IFNONNULL, done);
+            mv.visitInsn(Opcodes.POP);
+            mv.visitLdcInsn("-");
+            mv.visitLabel(done);
+            mv.visitInsn(Opcodes.ARETURN);
+            mv.visitLabel(plain);
+            mv.visitVarInsn(Opcodes.ALOAD, 0);
+            mv.visitFieldInsn(Opcodes.GETFIELD, c, "pid", str);
+            mv.visitInsn(Opcodes.ARETURN);
+        } else {                                // factoryPid != null: properties + vdo.xml.pid
+            mv.visitVarInsn(Opcodes.ALOAD, 0);
+            mv.visitFieldInsn(Opcodes.GETFIELD, c, "properties", "Ljava/util/Dictionary;");
+            mv.visitJumpInsn(Opcodes.IFNONNULL, done);
+            mv.visitVarInsn(Opcodes.ALOAD, 0);
+            mv.visitTypeInsn(Opcodes.NEW, "java/util/Hashtable");
+            mv.visitInsn(Opcodes.DUP);
+            mv.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/util/Hashtable", "<init>", "()V", false);
+            mv.visitFieldInsn(Opcodes.PUTFIELD, c, "properties", "Ljava/util/Dictionary;");
+            mv.visitLabel(done);
+            mv.visitVarInsn(Opcodes.ALOAD, 0);
+            mv.visitFieldInsn(Opcodes.GETFIELD, c, "properties", "Ljava/util/Dictionary;");
+            mv.visitLdcInsn(XML_PID);
+            mv.visitVarInsn(Opcodes.ALOAD, 0);
+            mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, c, "getPid", "()" + str, false);
+            mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/util/Dictionary", "put",
+                               "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", false);
+            mv.visitInsn(Opcodes.POP);
+            mv.visitLabel(plain);
+            mv.visitVarInsn(Opcodes.ALOAD, 0);
+            mv.visitFieldInsn(Opcodes.GETFIELD, c, "properties", "Ljava/util/Dictionary;");
+            mv.visitInsn(Opcodes.ARETURN);
+        }
+        mv.visitMaxs(4, 1);
+        mv.visitEnd();
+    }
+
     /** Whether classes of this loader see vdo.awt.GraphicString (the unit's fonts): looked up
      *  as a resource, not loaded -- a class loaded during a transform is not transformed, so
      *  it would be the original, without unitFont(). */

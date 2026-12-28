@@ -23,6 +23,7 @@ import jdk.internal.org.objectweb.asm.tree.*;
  *   T class class_id super field:code ...   (a type)
  *   M class message_id super field:code ... (a message; fields after the header)
  *   E enum NAME=id ...
+ *   P port_type interface functional correction   (a service's versions, checked on connect)
  * </pre>
  * codes: i l s b h y f d (int, long, string, boolean, short, byte, float, double), e&lt;enum&gt;
  * (enum id), o&lt;type&gt; (is-null flag, long class id, fields), O&lt;type&gt; (fields only),
@@ -221,6 +222,8 @@ public final class Setup {
         sb.append("# the wire layout of every type and message (decode()): T name class_id super fields,\n"
                 + "# M name message_id super fields, E enum constants\n");
         for (String l : types) sb.append(l).append('\n');
+        sb.append("# the services' versions (their PortType constants): P port_type interface functional correction\n");
+        for (String l : ports()) sb.append(l).append('\n');
         Files.writeString(out, sb, StandardCharsets.UTF_8);
         System.out.println(messages.size() + " messages, " + reqs.size() + " requests, " + unmatched
                 + " answered with MsgResultVoid, " + types.size() + " types -> " + out);
@@ -231,6 +234,18 @@ public final class Setup {
         static int argCount(String desc) {
             return jdk.internal.org.objectweb.asm.Type.getArgumentTypes(desc).length;
         }
+    }
+
+    /** P lines: every port type of the navigation API (vdo/nav/api/<x>/pt/<Name>PortType) with
+     *  its INTERFACE_VERSION, FUNCTIONAL_VERSION and CORRECTION_VERSION. */
+    List<String> ports() {
+        List<String> lines = new ArrayList<>();
+        for (ClassNode cn : classes.values()) {
+            if (!cn.name.startsWith("vdo/nav/api/") || !pkg(cn.name).endsWith("/pt") || !cn.name.endsWith("PortType")) continue;
+            Integer i = staticInt(cn, "INTERFACE_VERSION"), f = staticInt(cn, "FUNCTIONAL_VERSION"), c = staticInt(cn, "CORRECTION_VERSION");
+            if (i != null) lines.add("P " + simple(cn.name) + " " + i + " " + (f == null ? 0 : f) + " " + (c == null ? 0 : c));
+        }
+        return lines;
     }
 
     /** T / M / E lines for every class of vdo/nav with a decode() or enum constants. */

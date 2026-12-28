@@ -25,7 +25,7 @@ import java.util.concurrent.Executors;
  * choice takes effect at once and is applied again at every start (run-up).
  *
  *   skin        highline | sport | touareg | skoda     (/RNS/app Variant, /RNS/app/HMI skin)
- *   daynight    Day | Night                             (/system/settings DayNight)
+ *   daynight    Day | Night       the light sensor      (/system/settings DayNight, in Automatic)
  *   distance    km | miles                              (/system/settings DistanceUnit)
  *   temperature C | F                                   (/system/settings TemperatureUnit)
  *   language    de | en-gb | fr | ...                   (/system/settings Language)
@@ -87,7 +87,8 @@ final class HostMenu {
     static void applyAll() {
         String skin = SETTINGS.getProperty("skin");
         if (skin != null) applySkin(skin);
-        applyString("/system/settings", "DayNight", SETTINGS.getProperty("daynight"));
+        applyDayNight();
+        startDayNightFollower();
         applyString("system/settings", "DistanceUnit", SETTINGS.getProperty("distance"));
         applyString("system/settings", "TemperatureUnit", SETTINGS.getProperty("temperature"));
         String language = SETTINGS.getProperty("language");
@@ -119,6 +120,112 @@ final class HostMenu {
             for (java.awt.Component k : ((java.awt.Container) c).getComponents()) repaintAll(k);
     }
 
+    /**
+     * Day or night. The HMI's SETUP -> Display -> Day / Night keeps the user's choice as
+     * /system/settings HMIDayNight (0 automatic, 1 day, 2 night); for day or night the dimming
+     * application writes DayNight itself. In automatic it takes the car's light (the vehicle
+     * interface's dimming), which nothing feeds here: the host's light sensor (the menu's
+     * daynight) stands in for it. Without a choice yet the light sensor applies too.
+     */
+    static String lastDayNight;
+
+    static synchronized void applyDayNight() {
+        int choice = -1;
+        try {
+            Class<?> reg = Class.forName("vdo.uis.avt.RegistryHandler", true, Host.firmware);
+            choice = (Integer) reg.getMethod("getRegistryValueAsInt", String.class, String.class).invoke(null, "system/settings", "HMIDayNight");
+        } catch (Throwable ignored) {
+        }
+        if (choice == 1 || choice == 2) {        // the user's day or night: the HMI's own
+            lastDayNight = null;
+            return;
+        }
+        String value = SETTINGS.getProperty("daynight", "Day");
+        if (!value.equals(lastDayNight)) {
+            lastDayNight = value;
+            applyString("/system/settings", "DayNight", value);
+        }
+    }
+
+    static volatile boolean following;
+
+    /** Watches the HMI's day / night choice (twice a second). */
+    static void startDayNightFollower() {
+        if (following) return;
+        following = true;
+        Thread t = new Thread(() -> {
+            while (true) {
+                Host.sleep(500);
+                APPLY.execute(HostMenu::applyDayNight);
+            }
+        }, "fwstub host: day / night");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    /**
+     * The amplifier coding: the audio device (vdo.svc.mm.dev.audio AudioConfig) needs
+     * /settings/audio AmplifierConstellation and AudioVariant (system registry), which the unit's coding
+     * sets; without them its configuration is "not initialized", no channel set is chosen and
+     * the volumes read 0. Unset, the host codes constellation 0 (one of the firmware's
+     * SupportedConstellations 0, 1, 2, 6) and variant 0, during the services' run-up: after the
+     * registry's (which reloads the registry from its database) and before the audio device's.
+     */
+    static void audioCoding() {
+        try {
+            // the node as the audio device takes it: the system registry's node("/settings/audio")
+            // (RegistryHandler's getNode() of the same path gives another node)
+            Class<?> ctx = Class.forName("vdo.uis.avt.UISetContext", true, Host.firmware);
+            Object service = ctx.getMethod("getRegistryService").invoke(null);
+            Class<?> svc = Class.forName("vdo.bsl.svc.reg.RegistryService", true, Host.firmware);
+            Class<?> nodeType = Class.forName("vdo.bsl.svc.reg.RegistryNode", true, Host.firmware);
+            Object root = svc.getMethod("getSystemRegistry").invoke(service);
+            Object node = nodeType.getMethod("node", String.class).invoke(root, "/settings/audio");
+            for (String key : new String[]{"AmplifierConstellation", "AudioVariant"}) {
+                int value = (Integer) nodeType.getMethod("getInt", String.class, int.class).invoke(node, key, -1);
+                if (value < 0) {
+                    nodeType.getMethod("putInt", String.class, int.class).invoke(node, key, 0);
+                    Agent.note("host: amplifier coding", "/settings/audio " + key + " = " + nodeType.getMethod("getInt", String.class, int.class).invoke(node, key, -1));
+                }
+            }
+            // the coded curve items of that constellation and variant, per amplifier id (0, 1):
+            // /settings/audio/<constellation>/<amp>/<variant, hex> ByteArray, one byte per name of the
+            // audio configuration's PackedCodingItems (VolumeCurveID, BalanceCurveID, ...,
+            // CurveGainLoudness, ..., CurveSelectorEqualizer). The image has the curves
+            // (/settings/audio/VolumeCurves/1 ...) but not these items, which the unit gets coded:
+            // each curve and selector its first (1), each gain none (0).
+            byte[] items = packedCodingItems();
+            if (items == null) return;
+            for (String amp : new String[]{"0", "1"}) {
+                Object curves = nodeType.getMethod("node", String.class).invoke(root, "/settings/audio/0/" + amp + "/0");
+                if (nodeType.getMethod("getByteArray", String.class, byte[].class).invoke(curves, "ByteArray", null) == null) {
+                    nodeType.getMethod("putByteArray", String.class, byte[].class).invoke(curves, "ByteArray", items);
+                    Agent.note("host: amplifier coding", "/settings/audio/0/" + amp + "/0 ByteArray = the first curves");
+                }
+            }
+        } catch (Throwable t) {
+            Agent.note("host: amplifier coding", "failed: " + t);
+        }
+    }
+
+    /** The amplifier's curve items from the audio configuration's names, or null. */
+    static byte[] packedCodingItems() throws Exception {
+        Object admin = Host.service("org.osgi.service.cm.ConfigurationAdmin");
+        if (admin == null) return null;
+        Class<?> ca = Class.forName("org.osgi.service.cm.ConfigurationAdmin", true, Host.firmware);
+        Object[] found = (Object[]) ca.getMethod("listConfigurations", String.class).invoke(admin, "(PackedCodingItems=*)");
+        if (found == null || found.length == 0) return null;
+        Class<?> cfg = Class.forName("org.osgi.service.cm.Configuration", true, Host.firmware);
+        Object names = ((java.util.Dictionary<?, ?>) cfg.getMethod("getProperties").invoke(found[0])).get("PackedCodingItems");
+        List<Object> list = new ArrayList<>();
+        if (names instanceof Object[]) list.addAll(java.util.Arrays.asList((Object[]) names));
+        else if (names instanceof java.util.Collection) list.addAll((java.util.Collection<?>) names);
+        else if (names != null) for (String n : names.toString().split("[,\\s]+")) list.add(n);
+        byte[] items = new byte[list.size()];
+        for (int i = 0; i < items.length; i++) items[i] = (byte) (String.valueOf(list.get(i)).contains("Gain") ? 0 : 1);
+        return items;
+    }
+
     static void applySkin(String value) {
         for (String[] s : SKINS) {
             if (!s[1].equals(value)) continue;
@@ -143,6 +250,7 @@ final class HostMenu {
     /** The menu bar for the unit's window. */
     static MenuBar create() {
         MenuBar bar = new MenuBar();
+        HostMenu.bar = bar;
 
         Menu coding = new Menu("Coding");
         Menu skin = new Menu("Skin");
@@ -160,8 +268,8 @@ final class HostMenu {
         Menu car = new Menu("Car");
         Menu light = new Menu("Light sensor");
         List<CheckboxMenuItem> lights = new ArrayList<>();
-        lights.add(choice(light, lights, "Day", "daynight", "Day", () -> applyString("/system/settings", "DayNight", "Day")));
-        lights.add(choice(light, lights, "Night", "daynight", "Night", () -> applyString("/system/settings", "DayNight", "Night")));
+        lights.add(choice(light, lights, "Day", "daynight", "Day", HostMenu::applyDayNight));
+        lights.add(choice(light, lights, "Night", "daynight", "Night", HostMenu::applyDayNight));
         car.add(light);
         Menu distance = new Menu("Distance unit");
         List<CheckboxMenuItem> distances = new ArrayList<>();
@@ -175,6 +283,39 @@ final class HostMenu {
         car.add(temperature);
         bar.add(car);
         return bar;
+    }
+
+    static MenuBar bar;   // the window's menu bar, once made
+
+    /** A key-file line "menu Coding/Language/English": that item picked, as by a click. */
+    static void pick(String path) {
+        java.awt.EventQueue.invokeLater(() -> {
+            String[] parts = path.split("/");
+            java.awt.MenuItem found = null;
+            if (bar != null)
+                for (int i = 0; i < bar.getMenuCount() && found == null; i++)
+                    found = find(bar.getMenu(i), parts, 0);
+            if (!(found instanceof CheckboxMenuItem)) {
+                Agent.note("host: menu " + path, "no such item");
+                return;
+            }
+            CheckboxMenuItem item = (CheckboxMenuItem) found;
+            item.setState(true);
+            for (java.awt.event.ItemListener l : item.getItemListeners())
+                l.itemStateChanged(new ItemEvent(item, ItemEvent.ITEM_STATE_CHANGED, item, ItemEvent.SELECTED));
+        });
+    }
+
+    static java.awt.MenuItem find(java.awt.MenuItem m, String[] parts, int i) {
+        if (!m.getLabel().equals(parts[i])) return null;
+        if (i == parts.length - 1) return m;
+        if (!(m instanceof Menu)) return null;
+        Menu menu = (Menu) m;
+        for (int k = 0; k < menu.getItemCount(); k++) {
+            java.awt.MenuItem r = find(menu.getItem(k), parts, i + 1);
+            if (r != null) return r;
+        }
+        return null;
     }
 
     /** One choice of a group: ticked when it is the setting's value; picking it unticks the others. */

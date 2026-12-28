@@ -76,6 +76,9 @@ public class Host implements Function<Object[], Object> {
             // own thread, waited for at most 5 s (navigation waits for the navigation engine)
             int ok = 0, waiting = 0;
             for (Map.Entry<Integer, String> e : ids.entrySet()) {
+                // the amplifier coding: after the registry's run-up (it reloads the registry) and
+                // before the audio device's, which reads it
+                if (e.getValue().equals("vdo.svc.mm.dev.audio")) HostMenu.audioCoding();
                 boolean[] done = {false};
                 Thread t = new Thread(() -> {
                     try {
@@ -427,6 +430,7 @@ public class Host implements Function<Object[], Object> {
                         if (k.isBlank()) continue;
                         if (k.startsWith("registry-dump ")) registryDump(k.trim().substring(14).trim());
                         else if (k.trim().equals("ui-dump")) uiDump();
+                        else if (k.startsWith("menu ")) HostMenu.pick(k.trim().substring(5).trim());
                         else if (k.startsWith("registry-remove ")) registryRemove(k.trim().split("\\s+", 3));
                         else if (k.startsWith("registry ") || k.startsWith("registry-int ")) registry(k.trim().split("\\s+", 4));
                         else hardKey(k.trim());
