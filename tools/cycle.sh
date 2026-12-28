@@ -2,7 +2,7 @@
 # Copyright (c) 2026 Kristiyan (krcenov) - RNS510 Firmware Host, https://github.com/krcenov/RNS510-Firmware-Host
 # Licensed under the PolyForm Noncommercial License 1.0.0 (see LICENSE).
 # One firmware run: stop the previous run's navserver and JVM (PID files in the sandbox),
-# build the native core and navserver, write the protocol table, refresh the sandbox's own
+# build the native core, navserver and the agent, write the protocol table, refresh the sandbox's own
 # files (sandbox/), start navserver and the firmware, wait, summarise, screenshot.
 #   cycle.sh <boot name> [seconds after nav start-up] [FWTRACE prefixes]
 # The map disc (folder or ISO): RNS510_DISC, e.g. set in tools/local.sh (not in git).
@@ -17,6 +17,7 @@ done
 sleep 2
 cp -r "$H/sandbox/." "$S/"
 python "$H/native/build.py" 2>&1 | grep -i " error\|error C"
+(cd "$H/fwstub" && sh build.sh 2>&1 | grep -i "error") 
 python "$H/native/tools/navproto_gen.py" "$H/firmware_re/decompiled" navproto.txt >/dev/null
 python "$H/tools/aha_controls.py" "$H/firmware_re/decompiled" tffs0/data/AHA_controls.csv >/dev/null
 rm -f navserver.log
