@@ -39,6 +39,7 @@ public class Host implements Function<Object[], Object> {
             carUnits();                               // the car's units: km, degrees Celsius
             normalRunDown();                          // the unit was switched off normally last time
                                                       // (read when the HMI turns on; the user registry is up now)
+            mediaSourceIds();                         // the media sources' data source ids (from the next start)
             IPC.add(Host::triggerMessage);
             keyInput();                               // hard keys from the key file
             touchInput();                             // touches from the touch file
@@ -192,17 +193,81 @@ public class Host implements Function<Object[], Object> {
     static volatile Object eventService;
 
     static synchronized Object eventService() throws Exception {
-        if (eventService == null) {
-            Class<?> lax = Class.forName("vdo.fwa.impl.jlax.LAXAdaptor", true, firmware);
-            java.lang.reflect.Method gbc = lax.getDeclaredMethod("getBundleContext");
-            gbc.setAccessible(true);
-            Object ctx = gbc.invoke(null);
-            Class<?> bc = Class.forName("org.osgi.framework.BundleContext", true, firmware);
-            Object ref = bc.getMethod("getServiceReference", String.class).invoke(ctx, "vdo.rns.uii.eventdisp.EventDispatchService");
-            if (ref == null) return null;
-            eventService = bc.getMethod("getService", Class.forName("org.osgi.framework.ServiceReference", true, firmware)).invoke(ctx, ref);
-        }
+        if (eventService == null) eventService = service("vdo.rns.uii.eventdisp.EventDispatchService");
         return eventService;
+    }
+
+    /** A firmware OSGi service by class name (through the JLAX adaptor's bundle context); null if none. */
+    static Object service(String name) throws Exception {
+        Class<?> lax = Class.forName("vdo.fwa.impl.jlax.LAXAdaptor", true, firmware);
+        java.lang.reflect.Method gbc = lax.getDeclaredMethod("getBundleContext");
+        gbc.setAccessible(true);
+        Object ctx = gbc.invoke(null);
+        Class<?> bc = Class.forName("org.osgi.framework.BundleContext", true, firmware);
+        Object ref = bc.getMethod("getServiceReference", String.class).invoke(ctx, name);
+        if (ref == null) return null;
+        return bc.getMethod("getService", Class.forName("org.osgi.framework.ServiceReference", true, firmware)).invoke(ctx, ref);
+    }
+
+    /**
+     * The media sources' data source ids. The media player (app MMP) finds its sources in the
+     * registry (/app/MMP/sources/<name>, key ID = the JMF data source id) and pairs each with
+     * the multimedia layer's presentation space configuration of the same name (configuration
+     * admin, factory MEXICO_MULTIMEDIA: NAME, DATASOURCE). The firmware's registry has the ids
+     * of some sources (DAB, MDI, the phone, AV) but not of the ones that depend on the unit's
+     * hardware -- the tuner (FM, AM, RadioTP), the drive (CD, DVD, MP3: left out, see DRIVE_SOURCES),
+ * TV, the camera, Aux;
+     * on the unit those come from outside the Java application. Without them those sources are
+     * never created (the radio has no radio source, and none of its controls). This fills each
+     * missing id from the configuration named after the source and saves the registry: the media
+     * player reads its sources while the firmware starts, so they take effect from the next start.
+     */
+    /** Sources played from a drive (the DVD drive, the hard disk, the SD cards): without the
+     *  drive behind them their source objects fail -- the source manager stops at MP3's
+     *  mount points -- so they keep no id here. */
+    static final java.util.Set<String> DRIVE_SOURCES = java.util.Set.of("CDPlayer", "CDCPlayer", "DVDVideo", "MP3");
+
+    static void mediaSourceIds() {
+        try {
+            Object cm = service("org.osgi.service.cm.ConfigurationAdmin");
+            if (cm == null) { Agent.note("host: media sources", "no configuration admin"); return; }
+            Class<?> cmi = Class.forName("org.osgi.service.cm.ConfigurationAdmin", true, firmware);
+            Class<?> ci = Class.forName("org.osgi.service.cm.Configuration", true, firmware);
+            Object[] confs = (Object[]) cmi.getMethod("listConfigurations", String.class)
+                                           .invoke(cm, "(service.factoryPid=MEXICO_MULTIMEDIA)");
+            java.util.Map<String, String> source = new java.util.TreeMap<>();
+            for (Object c : confs == null ? new Object[0] : confs) {
+                java.util.Dictionary<?, ?> d = (java.util.Dictionary<?, ?>) ci.getMethod("getProperties").invoke(c);
+                Object n = d == null ? null : d.get("NAME"), ds = d == null ? null : d.get("DATASOURCE");
+                if (n != null && ds != null) source.put(n.toString(), ds.toString());
+            }
+            Class<?> reg = Class.forName("vdo.uis.avt.RegistryHandler", true, firmware);
+            Class<?> rn = Class.forName("vdo.bsl.svc.reg.RegistryNode", true, firmware);
+            Object sources = reg.getMethod("getRegistryNode", String.class).invoke(null, "/app/MMP/sources");
+            if (sources == null) { Agent.note("host: media sources", "no /app/MMP/sources"); return; }
+            String[] names = (String[]) rn.getMethod("childrenNames").invoke(sources);
+            java.util.List<String> written = new java.util.ArrayList<>(), unknown = new java.util.ArrayList<>();
+            for (String name : names == null ? new String[0] : names) {
+                if (DRIVE_SOURCES.contains(name)) continue;
+                Object node = rn.getMethod("getNode", String.class).invoke(sources, name);
+                Object id = rn.getMethod("getString", String.class, String.class).invoke(node, "ID", null);
+                if (id != null) continue;
+                // the configuration named after the source: the name itself, or with the
+                // firmware's suffixes (MDI: MDIps, DAB: DABPS, FM: FMaps), as the ids it has show
+                String ds = null;
+                for (String suffix : new String[]{"", "ps", "aps", "PS"})
+                    if (ds == null) ds = source.get(name + suffix);
+                if (ds == null) { unknown.add(name); continue; }
+                rn.getMethod("putString", String.class, String.class).invoke(node, "ID", ds);
+                written.add(name + "=" + ds);
+            }
+            if (!written.isEmpty()) rn.getMethod("flush").invoke(sources);
+            Agent.note("host: media sources", (written.isEmpty() ? "all ids present" : "ids written (from the next start): " + written) +
+                                              (unknown.isEmpty() ? "" : "; no configuration for " + unknown));
+        } catch (Throwable t) {
+            Throwable c = t instanceof java.lang.reflect.InvocationTargetException ? t.getCause() : t;
+            Agent.note("host: media sources", "failed: " + c);
+        }
     }
 
     /** Hard-key events go out in order on one thread (not the AWT thread). */
@@ -268,6 +333,60 @@ public class Host implements Function<Object[], Object> {
         }
     }
 
+    /** A key-file line "registry-dump <path>": the system registry below path (keys, values,
+     *  children), written to registry-dump.txt on the sandbox drive. */
+    static void registryDump(String path) {
+        StringBuilder out = new StringBuilder();
+        try {
+            Class<?> reg = Class.forName("vdo.uis.avt.RegistryHandler", true, firmware);
+            Object node = reg.getMethod("getRegistryNode", String.class).invoke(null, path);
+            dumpNode(node, path, 0, out);
+            java.nio.file.Files.write(java.nio.file.Paths.get("/registry-dump.txt"), out.toString().getBytes("UTF-8"));
+            Agent.note("host: registry-dump " + path, out.length() + " characters to registry-dump.txt");
+        } catch (Throwable t) {
+            Throwable c = t instanceof java.lang.reflect.InvocationTargetException ? t.getCause() : t;
+            Agent.note("host: registry-dump " + path, "failed: " + c);
+        }
+    }
+
+    static void dumpNode(Object node, String path, int depth, StringBuilder out) throws Exception {
+        if (node == null || depth > 12) return;
+        Class<?> c = Class.forName("vdo.bsl.svc.reg.RegistryNode", true, firmware);
+        out.append(path).append("\n");
+        String[] keys = (String[]) c.getMethod("keys").invoke(node);
+        String[] children = (String[]) c.getMethod("childrenNames").invoke(node);
+        for (String k : keys == null ? new String[0] : keys) {
+            Object v;
+            try { v = c.getMethod("getString", String.class, String.class).invoke(node, k, null); }
+            catch (Throwable t) {
+                try { v = c.getMethod("getInt", String.class, int.class).invoke(node, k, Integer.MIN_VALUE); }
+                catch (Throwable t2) {
+                    try { v = c.getMethod("getBoolean", String.class, boolean.class).invoke(node, k, false); }
+                    catch (Throwable t3) { v = "?"; }
+                }
+            }
+            out.append("  ").append(k).append(" = ").append(v).append("\n");
+        }
+        for (String child : children == null ? new String[0] : children)
+            dumpNode(c.getMethod("getNode", String.class).invoke(node, child), path + "/" + child, depth + 1, out);
+    }
+
+    /** A key-file line "registry-remove <path> <key>": the key removed and the registry saved. */
+    static void registryRemove(String[] p) {
+        if (p.length < 3) { Agent.note("host: registry-remove", "usage: registry-remove <path> <key>"); return; }
+        try {
+            Class<?> reg = Class.forName("vdo.uis.avt.RegistryHandler", true, firmware);
+            Class<?> rn = Class.forName("vdo.bsl.svc.reg.RegistryNode", true, firmware);
+            Object node = reg.getMethod("getRegistryNode", String.class).invoke(null, p[1]);
+            rn.getMethod("remove", String.class).invoke(node, p[2]);
+            rn.getMethod("flush").invoke(node);
+            Agent.note("host: registry-remove", p[1] + " " + p[2]);
+        } catch (Throwable t) {
+            Throwable c = t instanceof java.lang.reflect.InvocationTargetException ? t.getCause() : t;
+            Agent.note("host: registry-remove " + p[2], "failed: " + c);
+        }
+    }
+
     static void keyInput() {
         Thread t = new Thread(() -> {
             java.nio.file.Path file = java.nio.file.Paths.get(System.getProperty("fwstub.keys", "/keys.txt"));
@@ -280,7 +399,9 @@ public class Host implements Function<Object[], Object> {
                     java.nio.file.Files.write(file, new byte[0]);
                     for (String k : lines) {
                         if (k.isBlank()) continue;
-                        if (k.startsWith("registry ") || k.startsWith("registry-int ")) registry(k.trim().split("\\s+", 4));
+                        if (k.startsWith("registry-dump ")) registryDump(k.trim().substring(14).trim());
+                        else if (k.startsWith("registry-remove ")) registryRemove(k.trim().split("\\s+", 3));
+                        else if (k.startsWith("registry ") || k.startsWith("registry-int ")) registry(k.trim().split("\\s+", 4));
                         else hardKey(k.trim());
                     }
                 } catch (Throwable x) {
