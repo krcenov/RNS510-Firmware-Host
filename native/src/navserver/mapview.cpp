@@ -274,6 +274,13 @@ struct State {
     double car_lat = 0, car_lon = 0, car_heading = 0;
     std::vector<Pt> route;
     uint64_t route_version = 0;
+    struct Shown {
+        std::vector<Pt> points;
+        int style = 0;
+        bool highlighted = false;
+    };
+    std::map<int32_t, Shown> shown;   // alternative routes, by route id
+    uint64_t shown_version = 0;
     bool dirty = true;
     RoadNet* net = nullptr;
     const FeaFile* fea = nullptr;
@@ -362,6 +369,14 @@ private:
     ID2D1PathGeometry* route_ = nullptr;
     uint64_t route_version_ = ~0ull;
     double route_lon0_ = 0, route_lat0_ = 0;
+    struct ShownGeometry {
+        ID2D1PathGeometry* path = nullptr;
+        double lon0 = 0, lat0 = 0;
+        int style = 0;
+        bool highlighted = false;
+    };
+    std::vector<ShownGeometry> shown_;
+    uint64_t shown_version_ = 0;
     bool more_ = false;   // tiles left to load: draw again soon
     IDWriteFactory5* dwrite_ = nullptr;
     IWICImagingFactory* wic_ = nullptr;
@@ -561,6 +576,22 @@ void Renderer::render() {
         std::lock_guard<std::mutex> lock(g.m);
         for (auto& v : g.views)
             if (v.second.visible && v.second.has_window) views.push_back(v.second);
+        if (g.shown_version != shown_version_) {
+            for (ShownGeometry& s : shown_) release(s.path);
+            shown_.clear();
+            shown_version_ = g.shown_version;
+            for (int pass = 0; pass < 2; ++pass)   // the highlighted one last: drawn on top
+                for (const auto& e : g.shown) {
+                    if (e.second.highlighted != (pass == 1) || e.second.points.size() < 2) continue;
+                    ShownGeometry s;
+                    s.lon0 = e.second.points[0].lon;
+                    s.lat0 = e.second.points[0].lat;
+                    s.style = e.second.style;
+                    s.highlighted = e.second.highlighted;
+                    s.path = polyline_geometry(e.second.points, s.lon0, s.lat0);
+                    shown_.push_back(s);
+                }
+        }
         if (g.route_version != route_version_) {
             release(route_);
             route_version_ = g.route_version;
@@ -720,6 +751,18 @@ void Renderer::draw_map(ID2D1DeviceContext* t, const Frame& f, const D2D1::Matri
                 t->DrawGeometry(geo->path[c], brush, wpx, stroke_);
             }
         }
+    // the alternative routes in the colours of the HMI's choice buttons (by style = router mode:
+    // fastest red, shortest blue, economic orange), the highlighted one wider
+    static const D2D1_COLOR_F kStyle[3] = {D2D1::ColorF(0.85f, 0.10f, 0.10f), D2D1::ColorF(0.10f, 0.55f, 0.85f),
+                                           D2D1::ColorF(0.95f, 0.55f, 0.05f)};
+    for (const ShownGeometry& s : shown_) {
+        if (!s.path) continue;
+        t->SetTransform(f.view_of(s.lon0, s.lat0) * place);
+        brush->SetColor(D2D1::ColorF(0, 0, 0, 0.6f));
+        t->DrawGeometry(s.path, brush, s.highlighted ? 10.0f : 7.0f, stroke_);
+        brush->SetColor(kStyle[std::max(0, std::min(2, s.style))]);
+        t->DrawGeometry(s.path, brush, s.highlighted ? 7.0f : 4.5f, stroke_);
+    }
     if (route_) {   // the guided route
         t->SetTransform(f.view_of(route_lon0_, route_lat0_) * place);
         brush->SetColor(g.colours.route_outline);
@@ -1284,6 +1327,19 @@ void MapLayer::car(double lat, double lon, double heading) {
     g.car_lon = lon;
     g.car_heading = heading;
     g.dirty = true;
+}
+
+void MapLayer::show_route(int32_t id, std::vector<Pt> points, int style, bool highlighted) {
+    std::lock_guard<std::mutex> lock(g.m);
+    if (points.empty()) g.shown.erase(id);
+    else g.shown[id] = State::Shown{std::move(points), style, highlighted};
+    ++g.shown_version;
+    g.dirty = true;
+}
+
+double metres_per_pixel(int step) {
+    step = std::max(0, std::min(kMapScaleCount - 1, step));
+    return map_scales()[step].denominator * kScreenHeightM / 480.0;
 }
 
 void MapLayer::route(std::vector<Pt> points) {

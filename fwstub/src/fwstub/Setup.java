@@ -182,10 +182,11 @@ public final class Setup {
         List<String> lines = new ArrayList<>();
         String model = "vdo.nav.cfc.model.msg.";
         // the messaging framework's own model messages (DefaultRequestMessageFactory): begin / end
-        // read or update are void calls; registering for an aspect returns the listener's id
+        // read or update are void calls; registering for an aspect and deregistering return the
+        // listener's id (MsgResultInt: the client's ListenerVoidFuture reads it to drop its stub)
         lines.add("8 " + model + "MsgModelBeginRead 17 " + VOID);
         lines.add("9 " + model + "MsgModelBeginUpdate 17 " + VOID);
-        lines.add("10 " + model + "MsgModelDeregisterForAspect 17 " + VOID);
+        lines.add("10 " + model + "MsgModelDeregisterForAspect 20 vdo.nav.cfc.messaging.msg.MsgResultInt");
         lines.add("11 " + model + "MsgModelEndRead 17 " + VOID);
         lines.add("12 " + model + "MsgModelEndUpdate 17 " + VOID);
         lines.add("13 " + model + "MsgModelRegisterForAspect 20 vdo.nav.cfc.messaging.msg.MsgResultInt");

@@ -485,11 +485,38 @@ bool has_listener(int32_t handle, int32_t aspect) {
 constexpr int32_t kRouteStatusChanged = 50398464, kRouteSectionChanged = 50398208, kJourneyStatusChanged = 50397952;
 constexpr int32_t kGuidanceActiveChanged = 33817088, kGuidanceStatusChanged = 33817600, kManeuverChanged = 33818112;
 constexpr int32_t kManeuverProximityChanged = 33817856;
+constexpr int32_t kManeuverTriggerChanged = 33818704;
+
+// Manoeuvre triggers (MANEUVERTRIGGER_TYPE_MANEUVERICON): how near the next manoeuvre is, in
+// stages the HMI's visual guidance follows -- 4 far (the road ahead), 3 the pre-announcement,
+// 2 the announcement, 1 at the manoeuvre (distance bar, turn-in street, junction view). The
+// stages' distances by the speed driven (motorway, country road, town; the tier taken once per
+// manoeuvre); the disc has none. A manoeuvre's stage only counts down.
+int speed_tier(double kmh) { return kmh >= 90 ? 0 : kmh >= 60 ? 1 : 2; }
+int trigger_stage(double to_m, int tier, double* from_m) {
+    static const double kM[3][3] = {{2000, 1000, 400}, {800, 400, 150}, {300, 150, 50}};   // stages 3, 2, 1
+    const double* d = kM[tier];
+    for (int i = 2; i >= 0; --i)   // nearest first: d[2] is stage 1's
+        if (to_m <= d[i]) { *from_m = d[i]; return 3 - i; }
+    *from_m = to_m;
+    return 4;
+}
+
+Value trigger_value(int stage, int64_t maneuver, double to_m, double from_m, bool urban) {
+    return O("ManeuverTriggerChangedNfy", {{"maneuverTrigger", I(stage)}, {"maxManeuverTriggers", I(4)},
+                                           {"relatedManeuverDescription", I(maneuver)},
+                                           {"maneuverTriggerType", E("MANEUVERTRIGGER_TYPE_MANEUVERICON")},
+                                           {"distanceToManeuverDescription", I(static_cast<int64_t>(std::max(0.0, to_m)))},
+                                           {"distanceToManeuverDescriptionInitial", I(static_cast<int64_t>(from_m))},
+                                           {"positionProperty", E(urban ? "POSITION_PROPERTY_URBAN" : "POSITION_PROPERTY_NONURBAN")},
+                                           {"announcementPartition", I(3)}});
+}
 constexpr int32_t kStreetAddress = 37121, kMapMatchingPosition = 37122;
 constexpr int32_t kMapConfigurationChanged = 33685760;
 
 struct RouteObj {
     int32_t handle = 0, journey = 0, info = 0;
+    int mode = 0;                                  // the router's: 0 fastest, 1 shortest, 2 economic
     std::mutex m;
     bool done = false, ok = false;
     std::string why;
@@ -498,6 +525,19 @@ struct RouteObj {
 using RouteP = std::shared_ptr<RouteObj>;
 std::mutex g_routes_mutex;
 std::map<int32_t, Pt> g_journey_dest;             // journey -> its destination
+std::map<int32_t, std::vector<int>> g_journey_modes;   // journey -> its alternative routes' options (router modes)
+std::map<int32_t, int> g_journey_mode;                  // journey -> its route option (the one route without alternatives)
+std::set<int32_t> g_shown_routes;                  // routes shown besides the guided one (SetRouteAppearanceReq)
+
+// RouteOptionType <-> the router's mode (fastest 0, shortest 1, economic 2; "optimal": fastest)
+int mode_of_option(const std::string& type) {
+    if (type == "ROUTE_OPTION_SHORT_ROUTE") return 1;
+    if (type == "ROUTE_OPTION_ECONOMIC_ROUTE") return 2;
+    return 0;
+}
+const char* option_of_mode(int mode) {
+    return mode == 1 ? "ROUTE_OPTION_SHORT_ROUTE" : mode == 2 ? "ROUTE_OPTION_ECONOMIC_ROUTE" : "ROUTE_OPTION_FASTEST_ROUTE";
+}
 std::map<int32_t, std::vector<int32_t>> g_journey_routes;
 std::map<int32_t, RouteP> g_routes;                // by route and by route info handle
 int32_t g_journey_model = 0, g_guidance_model = 0;
@@ -513,6 +553,47 @@ RouteP route_obj(int32_t handle) {
     std::lock_guard<std::mutex> lock(g_routes_mutex);
     auto it = g_routes.find(handle);
     return it == g_routes.end() ? nullptr : it->second;
+}
+
+// In the overview (MAP_MODE_OVERVIEW_MAP) the view fits the shown routes: the smallest zoom step
+// at which they fit the part of the view the HMI leaves free (SetVisibleAreaReq), centred there.
+void fit_overview(int32_t view) {
+    std::vector<int32_t> ids;
+    {
+        std::lock_guard<std::mutex> lock(g_routes_mutex);
+        ids.assign(g_shown_routes.begin(), g_shown_routes.end());
+    }
+    double lat0 = 90, lat1 = -90, lon0 = 180, lon1 = -180;
+    for (int32_t id : ids) {
+        RouteP ro = route_obj(id);
+        if (!ro) continue;
+        std::lock_guard<std::mutex> lock(ro->m);
+        for (const Pt& p : ro->route.points) {
+            lat0 = std::min(lat0, p.lat); lat1 = std::max(lat1, p.lat);
+            lon0 = std::min(lon0, p.lon); lon1 = std::max(lon1, p.lon);
+        }
+    }
+    if (lat0 > lat1) return;
+    g_map.view(view, [&](ViewState& v) {
+        if (!v.overview) return;
+        int w = v.right - v.left, h = v.bottom - v.top;
+        int al = v.has_area ? v.area_left : 0, at = v.has_area ? v.area_top : 0;
+        int ar = v.has_area ? v.area_right : w, ab = v.has_area ? v.area_bottom : h;
+        double clat = (lat0 + lat1) / 2, clon = (lon0 + lon1) / 2;
+        double cosl = std::cos(clat * 3.14159265358979323846 / 180.0);
+        double dy = (lat1 - lat0) * 111320.0, dx = (lon1 - lon0) * 111320.0 * cosl;
+        int step = kMapScaleCount - 1;
+        for (int k = 0; k < kMapScaleCount; ++k)
+            if (dx / metres_per_pixel(k) <= 0.9 * (ar - al) && dy / metres_per_pixel(k) <= 0.9 * (ab - at)) { step = k; break; }
+        double mpp = metres_per_pixel(step);
+        // the routes' centre at the free area's centre: the view's centre shifted by the difference
+        double ex = (w / 2.0 - (al + ar) / 2.0) * mpp, ny = ((at + ab) / 2.0 - h / 2.0) * mpp;
+        v.center_lat = clat + ny / 111320.0;
+        v.center_lon = clon + ex / (111320.0 * cosl);
+        v.has_center = true;
+        v.follow = false;
+        v.scale = step;
+    });
 }
 
 // a route's status: in progress, fully available, or an error
@@ -556,7 +637,9 @@ void calculate(RouteP r, Pt from, Pt to) {
     std::thread([r, from, to] {
         nav::Route route;
         std::string why;
-        bool ok = g_net.route(from, to, Options(), route, why);
+        Options options;
+        options.mode = r->mode;
+        bool ok = g_net.route(from, to, options, route, why);
         {
             std::lock_guard<std::mutex> lock(r->m);
             r->route = std::move(route);
@@ -564,7 +647,7 @@ void calculate(RouteP r, Pt from, Pt to) {
             r->why = why;
             r->done = true;
         }
-        logf("route %d: %s\n", r->handle,
+        logf("route %d (%s): %s\n", r->handle, option_of_mode(r->mode),
              ok ? (std::to_string(static_cast<int>(r->route.length)) + " m, " + std::to_string(static_cast<int>(r->route.time)) +
                    " s, " + std::to_string(r->route.maneuvers.size()) + " manoeuvres").c_str()
                 : why.c_str());
@@ -608,7 +691,10 @@ Value maneuver_value(const nav::Route& r, size_t k) {
     Value names = O("ManeuverStreetNameSet", {{"roadClass", E("ROAD_CLASS_STREET")},
                                               {"streetNames", A({O("ManeuverName", {{"name", S(m.name)}, {"speakable", B(true)}})})}});
     Pt p = r.point_at(m.at);
-    Value v = O(ring ? "ManeuverDescriptionRoundabout" : "ManeuverDescription",
+    // the subclass its type names: the HMI casts a TURN to ManeuverDescriptionTurn (and a
+    // DESTINATION to ManeuverDescriptionDestination) -- the base class made its guidance task throw
+    const char* cls = ring ? "ManeuverDescriptionRoundabout" : dest ? "ManeuverDescriptionDestination" : "ManeuverDescriptionTurn";
+    Value v = O(cls,
                 {{"ID", I(static_cast<int64_t>(k) + 1)},
                  {"trafficFlow", E("TRAFFIC_FLOW_RIGHT")},
                  {"distanceToPreviousManeuverDescription", I(static_cast<int64_t>(prev))},
@@ -622,6 +708,21 @@ Value maneuver_value(const nav::Route& r, size_t k) {
                  {"location", O("Location", {{"locationType", E("LOCATION_COORDINATE_ON_ROAD")}, {"coordinate", coordinate(p.lat, p.lon)}})},
                  {"images", A({O("NavigationImage", {{"name", S(m.pictogram)}, {"navigationImageType", E("NAVIGATIONIMAGE_TYPE_MANEUVERICON")}})})}});
     if (ring) v.set("orientationBarNumberOfExit", I(m.exit));
+    if (dest) {
+        v.set("destinationType", E("MANEUVERDESCRIPTION_DESTINATION_TYPE_FINAL_STAGE"));
+        v.set("characteristic", E("MANEUVERDESCRIPTION_DESTINATION_CHARACTERISTIC_INTERSECTION"));
+        v.set("side", E("MANEUVERDESCRIPTION_DESTINATION_SIDE_ON_ROUTE"));
+    } else if (!ring) {
+        // the direction by the turn's angle (+ right): straight within 20 degrees, keep within 45,
+        // a U-turn beyond 160
+        double a = m.angle;
+        const char* dir = std::fabs(a) <= 20 ? "TURN_DIRECTION_STRAIGHT_ON"
+                          : std::fabs(a) >= 160 ? "TURN_DIRECTION_UTURN"
+                          : std::fabs(a) <= 45 ? (a > 0 ? "TURN_DIRECTION_KEEP_RIGHT" : "TURN_DIRECTION_KEEP_LEFT")
+                                               : (a > 0 ? "TURN_DIRECTION_TURN_RIGHT" : "TURN_DIRECTION_TURN_LEFT");
+        v.set("turnDirectionType", E(dir));
+        v.set("junctionType", E("JUNCTION_TYPE_STANDARD_CROSSING"));
+    }
     return v;
 }
 
@@ -666,6 +767,7 @@ void guidance_began(RouteP r) {
     std::thread([r] {
         const double dt = 0.5;
         int64_t last_k = next_maneuver_index(r->route, 0);
+        int last_stage = 0, tier = -1;
         std::string last_street;
         for (;;) {
             std::this_thread::sleep_for(std::chrono::milliseconds(static_cast<int>(dt * 1000)));
@@ -700,8 +802,20 @@ void guidance_began(RouteP r) {
             int64_t k = next_maneuver_index(r->route, along);
             if (k != last_k) {
                 last_k = k;
+                last_stage = 0;
+                tier = -1;
                 notify(g_guidance_model, kManeuverChanged, "ManeuverChangedNfy",
                        O("ManeuverChangedNfy", {{"maneuverDescription", maneuver_value(r->route, static_cast<size_t>(k))}}));
+            }
+            if (k >= 0) {
+                double to_m = r->route.maneuvers[static_cast<size_t>(k)].at - along, from_m = 0;
+                if (tier < 0) tier = speed_tier(g_car.speed);
+                int stage = trigger_stage(to_m, tier, &from_m);
+                if (last_stage == 0 || stage < last_stage) {
+                    last_stage = stage;
+                    notify(g_guidance_model, kManeuverTriggerChanged, "ManeuverTriggerChangedNfy",
+                           trigger_value(stage, k + 1, to_m, from_m, tier == 2));
+                }
             }
             std::string street = r->route.street_at(along);
             if (street != last_street) {
@@ -857,15 +971,23 @@ const std::map<std::string, Handler>& handlers() {
              g_listeners.emplace(std::make_pair(r.handle, static_cast<int32_t>(r.fields.int_of("aspectId"))), Listener{r.session, id});
              return O("MsgResultInt", {{"intResult", I(id)}});
          }},
+        // deregistering returns the removed listener's id (MsgResultInt): the client's
+        // ListenerVoidFuture reads it, and a reply of another type left its caller waiting
         {"MsgModelDeregisterForAspect",
          [](const Request& r) {
+             int32_t removed = 0;
              std::lock_guard<std::mutex> lock(g_listeners_mutex);
              auto range = g_listeners.equal_range({r.handle, static_cast<int32_t>(r.fields.int_of("aspectId"))});
              for (auto it = range.first; it != range.second;) {
                  SessionP s = it->second.session.lock();
-                 it = (!s || s == r.session) ? g_listeners.erase(it) : std::next(it);
+                 if (!s || s == r.session) {
+                     removed = it->second.id;
+                     it = g_listeners.erase(it);
+                 } else {
+                     it = std::next(it);
+                 }
              }
-             return Value();
+             return O("MsgResultInt", {{"intResult", I(removed)}});
          }},
 
         // the engine's configuration: British English, metric
@@ -1060,10 +1182,46 @@ const std::map<std::string, Handler>& handlers() {
              });
              return Value();
          }},
+        {"SetVisibleAreaReq",
+         [](const Request& r) {
+             g_map.view(r.handle, [&](ViewState& v) {
+                 v.area_left = static_cast<int>(r.fields.int_of("left"));
+                 v.area_top = static_cast<int>(r.fields.int_of("top"));
+                 v.area_right = static_cast<int>(r.fields.int_of("right"));
+                 v.area_bottom = static_cast<int>(r.fields.int_of("bottom"));
+                 v.has_area = v.area_right > v.area_left && v.area_bottom > v.area_top;
+             });
+             return O("GetReturnCodeRsp", {{"returnCode", E("MAP_RETURN_CODE_SUCCESS")}});
+         }},
+        // a calculated route on the map (the alternative routes while the user chooses): shown,
+        // highlighted or hidden; in the overview the view fits the shown routes
+        {"SetRouteAppearanceReq",
+         [](const Request& r) {
+             int32_t id = static_cast<int32_t>(r.fields.int_of("routeId"));
+             const Value* a = r.fields.get("appearance");
+             int64_t appearance = a ? a->i : 0;
+             RouteP ro = route_obj(id);
+             bool shown = (appearance & 3) == 1 || (appearance & 3) == 2;
+             std::vector<Pt> points;
+             if (ro && shown) {
+                 std::lock_guard<std::mutex> lock(ro->m);
+                 points = ro->route.points;
+             }
+             g_map.show_route(id, points, ro ? ro->mode : 0, (appearance & 3) == 2);
+             {
+                 std::lock_guard<std::mutex> lock(g_routes_mutex);
+                 if (shown && !points.empty()) g_shown_routes.insert(id);
+                 else g_shown_routes.erase(id);
+             }
+             fit_overview(r.handle);
+             return O("GetReturnCodeRsp", {{"returnCode", E("MAP_RETURN_CODE_SUCCESS")}});
+         }},
         {"SetMapModeReq",
          [](const Request& r) {
              bool follow = r.fields.str_of("mapMode") == "MAP_MODE_VEHICLE_FOLLOW";
+             bool overview = r.fields.str_of("mapMode") == "MAP_MODE_OVERVIEW_MAP";
              g_map.view(r.handle, [&](ViewState& v) {
+                 v.overview = overview;
                  if (!follow && !v.has_center) {   // user interaction starts where the car is
                      v.center_lat = g_car.lat;
                      v.center_lon = g_car.lon;
@@ -1225,25 +1383,100 @@ const std::map<std::string, Handler>& handlers() {
                  const Value* c = loc ? loc->get("coordinate") : nullptr;
                  if (c && !c->null()) dest = {c->get("longitude")->d * kDegPerRad, c->get("latitude")->d * kDegPerRad};
              }
+             // the routes' options: the destination stage's list (route i by option i: the HMI shows
+             // route i with option i's colour), else the journey's one
+             std::vector<int> modes;
+             const Value* list = stages && !stages->items.empty() ? stages->items.back().get("routeOptions") : nullptr;
+             if (list)
+                 for (const Value& o : list->items)
+                     if (!o.null()) modes.push_back(mode_of_option(o.str_of("routeOptionType")));
+             const Value* option = d ? d->get("routeOption") : nullptr;
+             int single = option && !option->null() ? mode_of_option(option->str_of("routeOptionType")) : 0;
+             if (modes.empty()) modes.push_back(single);
+             std::string names;
+             for (int m : modes) names += std::string(names.empty() ? "" : ", ") + option_of_mode(m);
              std::lock_guard<std::mutex> lock(g_routes_mutex);
              g_journey_dest[h] = dest;
-             logf("journey %d: to %.5f, %.5f (%zu stages)\n", h, dest.lat, dest.lon, stages ? stages->items.size() : 0);
+             g_journey_modes[h] = modes;
+             g_journey_mode[h] = single;
+             logf("journey %d: to %.5f, %.5f (%zu stages; %s; alternatives %s)\n", h, dest.lat, dest.lon,
+                  stages ? stages->items.size() : 0, option_of_mode(single), names.c_str());
              return O("CreateJourneyRsp", {{"result__H", I(h)}});
          }},
+        // the route, and with "alternatives" (the HMI's alternative routes) as many more, at most
+        // three in all: the first by the user's route option, the others by the router's other modes
+        // (fastest, shortest, economic), each with its option (GetRouteOptionsReq)
         {"CalculateRoutesFromToReq",
          [](const Request& r) {
-             auto ro = std::make_shared<RouteObj>();
-             ro->handle = next_handle();
-             ro->journey = r.handle;
+             int extra = static_cast<int>(std::max<int64_t>(0, std::min<int64_t>(2, r.fields.int_of("alternatives"))));
              Pt dest;
+             std::vector<int> wanted;
              {
                  std::lock_guard<std::mutex> lock(g_routes_mutex);
                  dest = g_journey_dest[r.handle];
-                 g_routes[ro->handle] = ro;
-                 g_journey_routes[r.handle] = {ro->handle};
+                 // without alternatives the journey's own option; with them, the stage's list
+                 wanted = extra == 0 ? std::vector<int>{g_journey_mode[r.handle]} : g_journey_modes[r.handle];
              }
-             calculate(ro, Pt{g_car.lon, g_car.lat}, dest);
-             return O("RouteArrayRsp", {{"result__H", A({I(ro->handle)})}});
+             std::vector<int> modes;
+             for (int m : wanted)
+                 if (static_cast<int>(modes.size()) < 1 + extra && std::find(modes.begin(), modes.end(), m) == modes.end()) modes.push_back(m);
+             for (int m = 0; m < 3 && static_cast<int>(modes.size()) < 1 + extra; ++m)
+                 if (std::find(modes.begin(), modes.end(), m) == modes.end()) modes.push_back(m);
+             if (modes.empty()) modes.push_back(0);
+             std::vector<RouteP> routes;
+             std::vector<Value> handles;
+             {
+                 std::lock_guard<std::mutex> lock(g_routes_mutex);
+                 std::vector<int32_t>& list = g_journey_routes[r.handle];
+                 list.clear();
+                 for (int m : modes) {
+                     auto ro = std::make_shared<RouteObj>();
+                     ro->handle = next_handle();
+                     ro->journey = r.handle;
+                     ro->mode = m;
+                     g_routes[ro->handle] = ro;
+                     list.push_back(ro->handle);
+                     routes.push_back(ro);
+                     handles.push_back(I(ro->handle));
+                 }
+             }
+             for (const RouteP& ro : routes) calculate(ro, Pt{g_car.lon, g_car.lat}, dest);
+             return O("RouteArrayRsp", {{"result__H", A(handles)}});
+         }},
+        // a route's length per road class: the HMI works out the travel time from it with its own
+        // speed table (RemainingTravelTimeCalculator) -- the alternative routes' buttons, the
+        // remaining time. The router's road classes are numbered as the API's RoadClass.
+        {"GetRoadClassStatisticReq",
+         [](const Request& r) {
+             RouteP ro = route_obj(r.handle);
+             if (!ro) return Value();
+             std::map<int, double> by_class;
+             {
+                 std::lock_guard<std::mutex> lock(ro->m);
+                 for (const Step& st : ro->route.steps) by_class[st.klass] += st.length;
+             }
+             std::vector<Value> entries;
+             for (const auto& c : by_class) {
+                 std::string cls = g_proto.enum_name("vdo.nav.api.shared.types.db.RoadClass", c.first);
+                 if (cls.empty()) cls = "ROAD_CLASS_MISC";
+                 entries.push_back(O("RoadClassStatisticEntry", {{"roadClass", E(cls.c_str())},
+                                                                 {"roadRank", E("ROAD_RANK_0")},
+                                                                 {"roadClassLength", I(static_cast<int64_t>(c.second + 0.5))}}));
+             }
+             Value id = O("JourneyRouteId", {{"journeyId", I(ro->journey)}, {"routeId", I(ro->handle)},
+                                             {"routeSectionId", I(0)}, {"routeSectionDetourId", I(-1)}});
+             Value stat = O("RoadClassStatistic", {{"journeyRouteId", id}, {"country", S("")},
+                                                   {"roadClassStatisticEntries", A(entries)}, {"waypointID", I(-1)}});
+             return O("GetRoadClassStatisticRsp", {{"result", O("RoadClassStatisticSummary", {{"roadClassStatistics", A({stat})}})}});
+         }},
+        // no speed table of its own: the HMI then takes its built-in one (by road class)
+        {"GetSpeedTableReq", [](const Request&) { return O("GetSpeedTableRsp", {{"table", Value()}}); }},
+        {"GetRouteOptionsReq",
+         [](const Request& r) {
+             RouteP ro = route_obj(r.handle);
+             int mode = ro ? ro->mode : 0;
+             return O("GetRouteOptionsRsp", {{"result", A({O("RouteOption", {{"routeOptionType", E(option_of_mode(mode))},
+                                                                              {"routeConstraint", I(0)}})})}});
          }},
         {"GetRoutesReq", [](const Request& r) { return O("RouteArrayRsp", {{"result__H", routes_of(r.handle)}}); }},
         {"GetRouteStatusSetReq",

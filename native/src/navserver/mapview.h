@@ -35,6 +35,8 @@ void set_imperial_scales(bool imperial);
 bool imperial_scales();
 // The zoom steps in use (metric or imperial), kMapScaleCount of them.
 const MapScale* map_scales();
+// Metres per screen pixel at a zoom step.
+double metres_per_pixel(int step);
 
 struct ViewState {
     int32_t handle = 0;                                 // the view's engine handle
@@ -48,6 +50,9 @@ struct ViewState {
     bool follow = true;                                 // vehicle follow; else user interaction
     double center_lat = 0, center_lon = 0;              // the centre without vehicle follow
     bool has_center = false;
+    bool overview = false;                              // MAP_MODE_OVERVIEW_MAP: fitted to the shown routes
+    int area_left = 0, area_top = 0, area_right = 0, area_bottom = 0;   // the part not covered by the HMI
+    bool has_area = false;                              // (SetVisibleAreaReq, view pixels)
 };
 
 class MapLayer {
@@ -67,6 +72,10 @@ public:
     // The colour theme (SetThemeReq): "DayColorTheme" or "NightColorTheme"; false: unknown.
     bool theme(const std::string& name);
     void route(std::vector<Pt> points);   // the guided route; empty: none
+    // A calculated route shown besides the guided one (the alternative routes to choose from):
+    // style 0 fastest (red), 1 shortest (blue), 2 economic (orange); highlighted drawn above the
+    // others; empty: hidden.
+    void show_route(int32_t id, std::vector<Pt> points, int style, bool highlighted);
     // What is under a tap on a view (PickItemsReq): the POI icons drawn within radius
     // pixels of (x, y) in the view, nearest first.
     struct Picked { int64_t partition; double lat, lon; };
