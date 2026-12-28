@@ -1,3 +1,5 @@
+// Copyright (c) 2026 Kristiyan (krcenov) - RNS510 Firmware Host, https://github.com/krcenov/RNS510-Firmware-Host
+// Licensed under the PolyForm Noncommercial License 1.0.0 (see LICENSE).
 // The map: on the unit the navigation engine draws the map on a graphics layer under
 // the HMI, and the HMI paints its colour key (magenta) where the map shows through.
 // Here the engine's layer is a native window kept directly under the firmware's

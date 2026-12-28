@@ -1,3 +1,5 @@
+// Copyright (c) 2026 Kristiyan (krcenov) - RNS510 Firmware Host, https://github.com/krcenov/RNS510-Firmware-Host
+// Licensed under the PolyForm Noncommercial License 1.0.0 (see LICENSE).
 // navserver -- a stand-in for the RNS510's navigation engine (navcore): the
 // firmware's Java HMI reaches the engine over TCP on 127.0.0.1, one port per
 // service (naviservice.xml / naviclient.xml). Each message is framed as
@@ -19,6 +21,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdarg>
@@ -39,6 +42,7 @@
 #include "mapview.h"
 #include "fea.h"
 #include "poi.h"
+#include "edb.h"
 
 using namespace nav;
 
@@ -87,6 +91,7 @@ AddressData g_addr;
 RoadNet g_net;
 FeaFile g_fea;
 PoiData g_poi;
+Edb g_edb;
 std::atomic<int32_t> g_next_handle{1000};   // handles of the objects this engine hands out
 int32_t next_handle() { return g_next_handle++; }
 
@@ -98,8 +103,12 @@ struct Car {
 };
 Car g_car;
 
+// The API's coordinates are radians (vdo.nav.api.shared.types.geom.Coordinate: the HMI
+// converts with 180 / pi, and with cfc Coordinate.fromRadiant for the database); this
+// engine works in degrees and converts at the boundary.
+constexpr double kDegPerRad = 180.0 / 3.14159265358979323846;
 Value coordinate(double lat, double lon, double alt = 0) {
-    return O("Coordinate", {{"latitude", R(lat)}, {"longitude", R(lon)}, {"altitude", R(alt)}});
+    return O("Coordinate", {{"latitude", R(lat / kDegPerRad)}, {"longitude", R(lon / kDegPerRad)}, {"altitude", R(alt)}});
 }
 
 // Position(coordinate, heading, speed, validity LATLON|ALTITUDE|HEADING|SPEED, real sensor)
@@ -316,6 +325,36 @@ void address_point(Speller& s, double& lat, double& lon, std::string& type) {
             }
         }
     }
+}
+
+// A location at a point (a POI, a map point, a coordinate entered): the address of the
+// nearest street there
+Value location_at(double lat, double lon) {
+    const Country* c = g_addr.country_at(lon, lat);
+    City city = g_addr.nearest_city(lon, lat);
+    std::string town = city.name.substr(0, city.name.find(','));
+    std::string street = g_addr.road_name(g_addr.nearest_road(lon, lat, 0.01));
+    std::vector<Value> places;
+    if (c) places.push_back(place("PLACE_CATALOG", c->name));
+    if (!town.empty()) places.push_back(place("PLACE_CITY", town));
+    if (!street.empty()) places.push_back(place("PLACE_STREET", street));
+    std::string description = street.empty() ? town : town.empty() ? street : street + ", " + town;
+    return O("Location", {{"address", O("Address", {{"description", S(description)}, {"placeList", O("PlaceList", {{"placeList", A(places)}})}})},
+                          {"locationType", E(street.empty() ? "LOCATION_COORDINATE_OFF_ROAD" : "LOCATION_COORDINATE_ON_ROAD")},
+                          {"coordinate", coordinate(lat, lon)},
+                          {"navDBInfo", O("NavDBInfo", {{"dbVersion", I(std::atoi(g_info.number["VW"].c_str()))},
+                                                        {"cityName", S(town)},
+                                                        {"streetName", S(street)},
+                                                        {"onRoadCoordinate", coordinate(lat, lon)},
+                                                        {"translationType", E("TRANSLATION_TYPE_LATIN")}})}});
+}
+
+// a request's coordinate field (radians) in degrees
+bool degrees_of(const Value* c, double& lat, double& lon) {
+    if (!c || c->null() || !c->get("latitude") || !c->get("longitude")) return false;
+    lat = c->get("latitude")->d * kDegPerRad;
+    lon = c->get("longitude")->d * kDegPerRad;
+    return true;
 }
 
 Value location_of(Speller& s) {
@@ -691,6 +730,111 @@ void guidance_began(RouteP r) {
 
 // --- map views ------------------------------------------------------------------------------
 
+// --- the extensions database (EDB) -----------------------------------------------------------------
+
+// Database lists (standard POI, personal POI, Sirius), connections to their databases,
+// and predefined statements on a connection; a statement's results go to the
+// connection's statement-status listeners (aspect 3) as ExecuteDoneNfy.
+constexpr int32_t kStatementStatusAspect = 3;
+const char* const kEdb = "vdo.nav.api.edb.";
+
+struct EdbStatement {
+    int32_t connection = 0;
+    std::string name;
+    std::map<int32_t, std::string> params;   // entities by index
+    int32_t request_id = -1, steps = 200;
+    std::string status = "NAV_STMT_STATUS_IDLE";
+};
+std::mutex g_edb_mutex;
+std::map<std::string, int32_t> g_edb_lists;          // list name ("POI", "PersonalPoi", "NA_SIRIUS") -> handle
+std::map<int32_t, std::string> g_edb_connections;   // connection -> database name
+std::map<int32_t, EdbStatement> g_edb_statements;
+
+int32_t edb_list(const std::string& name) {
+    std::lock_guard<std::mutex> lock(g_edb_mutex);
+    int32_t& h = g_edb_lists[name];
+    if (!h) h = next_handle();
+    return h;
+}
+
+// the databases in a list: the disc's POI database in the standard list
+std::vector<std::string> edb_names(int32_t list) {
+    std::lock_guard<std::mutex> lock(g_edb_mutex);
+    auto it = g_edb_lists.find("POI");
+    if (g_edb.ready() && it != g_edb_lists.end() && it->second == list) return {"POI"};
+    return {};
+}
+
+int32_t edb_connect(const std::string& database) {
+    int32_t h = next_handle();
+    std::lock_guard<std::mutex> lock(g_edb_mutex);
+    g_edb_connections[h] = database;
+    return h;
+}
+
+// A statement run: its rows, or an error status
+Value edb_result(int32_t statement, int32_t request_id, bool with_ids) {
+    EdbStatement st;
+    {
+        std::lock_guard<std::mutex> lock(g_edb_mutex);
+        auto it = g_edb_statements.find(statement);
+        if (it == g_edb_statements.end()) return Value();
+        st = it->second;
+    }
+    std::string rows, error;
+    auto t0 = std::chrono::steady_clock::now();
+    bool ok = g_edb.execute(st.name, st.params, st.steps, rows, error);
+    double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    std::string status = ok ? "NAV_STMT_STATUS_FINISHED" : "NAV_STMT_STATUS_ERROR";
+    {
+        std::lock_guard<std::mutex> lock(g_edb_mutex);
+        auto it = g_edb_statements.find(statement);
+        if (it != g_edb_statements.end()) it->second.status = status;
+    }
+    if (ok) logf("[edb] %s: %zu bytes of rows, %.0f ms %s\n", st.name.c_str(), rows.size(), ms, g_edb.note().c_str());
+    else logf("[edb] %s: %s\n", st.name.c_str(), error.c_str());
+    Value v = O(with_ids ? std::string(kEdb) + "msg.ExecuteDoneNfy" : std::string(kEdb) + "types.edb.ExecuteResult",
+                {{"statementStatus", E(status)}, {"status", E(status)},
+                 {"errorCode", E(ok ? "NAV_ERRORCODE_OK" : "NAV_ERRORCODE_GENERAL_ERROR")},
+                 {"data", S(rows)}});
+    if (with_ids) {
+        v.set("statement__H", I(statement));
+        v.set("requestId", I(request_id));
+    }
+    return v;
+}
+
+// BeginExecute: the run on a worker, its result after the reply (the client files the
+// request id it is given before results can be matched to it)
+void edb_begin(int32_t statement, int32_t request_id, int32_t steps) {
+    int32_t connection;
+    {
+        std::lock_guard<std::mutex> lock(g_edb_mutex);
+        auto it = g_edb_statements.find(statement);
+        if (it == g_edb_statements.end()) return;
+        it->second.request_id = request_id;
+        it->second.steps = steps;
+        it->second.status = "NAV_STMT_STATUS_ACTIVE";
+        connection = it->second.connection;
+    }
+    std::thread([=] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        Value done = edb_result(statement, request_id, true);
+        if (!done.null()) notify(connection, kStatementStatusAspect, std::string(kEdb) + "msg.ExecuteDoneNfy", done);
+    }).detach();
+}
+
+// all of a statement's parameters as one entity (an entity per parameter)
+std::string edb_all_params(const EdbStatement& st) {
+    EntityWriter w;
+    int32_t last = st.params.empty() ? -1 : st.params.rbegin()->first;
+    for (int32_t k = 0; k <= last; ++k) {
+        auto it = st.params.find(k);
+        w.raw(it == st.params.end() ? std::string() : it->second);
+    }
+    return w.bytes();
+}
+
 // --- handlers ---------------------------------------------------------------------------------
 
 struct Request {
@@ -769,6 +913,20 @@ const std::map<std::string, Handler>& handlers() {
                                                            {"iso2CountryCode", S(c ? c->iso2 : std::string())},
                                                            {"positionProperty", E("POSITION_PROPERTY_URBAN")},
                                                            {"datasource", E("DS_REAL_SENSOR")}})}});
+         }},
+
+        // a location at a coordinate (POIs, map points, a coordinate entered)
+        {"CreateLocationCoordinateWithEntryPointsReq",
+         [](const Request& r) {
+             double lat, lon;
+             if (!degrees_of(r.fields.get("centerPoint"), lat, lon)) return Value();
+             return O("LocationResultRsp", {{"result", location_at(lat, lon)}});
+         }},
+        {"CreateLocationCoordinateEnhancedReq",
+         [](const Request& r) {
+             double lat, lon;
+             if (!degrees_of(r.fields.get("coord"), lat, lon)) return Value();
+             return O("LocationResultRsp", {{"result", location_at(lat, lon)}});
          }},
 
         // destination input: the speller
@@ -927,8 +1085,8 @@ const std::map<std::string, Handler>& handlers() {
              const Value* c = r.fields.get("position");
              if (c && !c->null())
                  g_map.view(r.handle, [&](ViewState& v) {
-                     v.center_lat = c->get("latitude")->d;
-                     v.center_lon = c->get("longitude")->d;
+                     v.center_lat = c->get("latitude")->d * kDegPerRad;
+                     v.center_lon = c->get("longitude")->d * kDegPerRad;
                      v.has_center = true;
                  });
              return Value();
@@ -944,22 +1102,23 @@ const std::map<std::string, Handler>& handlers() {
              return O("GetScreenPositionRsp", {{"position", coordinate(lat, lon)}});
          }},
         // the zoom steps: the unit's scale table, most detailed first
-        // POI categories on the map: MapPOIPartition(dbName, dbPartitions: the partition ids)
+        // POI categories on the map: MapPOIPartition(dbName, dbPartitions: an entity of partition
+        // rows [PoiPartition_ID, Icon_ID, {1, ...}, {2, Category_ID}], EdalWrapper.createCategoryEntityForMap)
         {"ShowPOIReq",
          [](const Request& r) {
              std::vector<int64_t> parts;
              const Value* list = r.fields.get("partitions");
              for (const Value& p : list ? list->items : std::vector<Value>()) {
                  if (p.str_of("dbName") != "POI") continue;
-                 std::string ids = p.str_of("dbPartitions");
-                 for (size_t k = 0; k < ids.size();) {
-                     if (!isdigit(static_cast<unsigned char>(ids[k]))) { ++k; continue; }
-                     size_t e = k;
-                     while (e < ids.size() && isdigit(static_cast<unsigned char>(ids[e]))) ++e;
-                     parts.push_back(std::stoll(ids.substr(k, e - k)));
-                     k = e;
+                 for (const EntityItem& row : entity_items(p.str_of("dbPartitions"))) {
+                     if (row.kind == EntityItem::Int) { parts.push_back(row.i); continue; }
+                     if (row.kind != EntityItem::Ent) continue;
+                     std::vector<EntityItem> cols = entity_items(row.s);
+                     if (!cols.empty() && cols[0].kind == EntityItem::Int) parts.push_back(cols[0].i);
                  }
              }
+             std::sort(parts.begin(), parts.end());
+             parts.erase(std::unique(parts.begin(), parts.end()), parts.end());
              logf("map: POI partitions shown: %zu\n", parts.size());
              g_map.poi_partitions(parts);
              return Value();
@@ -1017,7 +1176,7 @@ const std::map<std::string, Handler>& handlers() {
              if (stages && !stages->items.empty()) {
                  const Value* loc = stages->items.back().get("location");
                  const Value* c = loc ? loc->get("coordinate") : nullptr;
-                 if (c && !c->null()) dest = {c->get("longitude")->d, c->get("latitude")->d};
+                 if (c && !c->null()) dest = {c->get("longitude")->d * kDegPerRad, c->get("latitude")->d * kDegPerRad};
              }
              std::lock_guard<std::mutex> lock(g_routes_mutex);
              g_journey_dest[h] = dest;
@@ -1149,6 +1308,151 @@ const std::map<std::string, Handler>& handlers() {
              std::lock_guard<std::mutex> lock(g_spellers_mutex);
              g_spellers.erase(r.handle);
              return Value();
+         }},
+
+        // the extensions database: lists, connections, predefined statements
+        {"GetStandardPoiDatabaseListReq", [](const Request&) { return O("DatabaseListResultRsp", {{"result__H", I(edb_list("POI"))}}); }},
+        {"GetPersonalPoiDatabaseListReq",
+         [](const Request&) { return O("DatabaseListResultRsp", {{"result__H", I(edb_list("PersonalPoi"))}}); }},
+        {"GetSiriusDatabaseListReq", [](const Request&) { return O("DatabaseListResultRsp", {{"result__H", I(edb_list("NA_SIRIUS"))}}); }},
+        {"GetDatabaseListByNameReq",
+         [](const Request& r) { return O("DatabaseListResultRsp", {{"result__H", I(edb_list(r.fields.str_of("databaseName")))}}); }},
+        {"GetDatabaseListReadyStatusReq",
+         [](const Request&) { return O("GetDatabaseListReadyStatusRsp", {{"readyStatus", E("NAV_DATABASE_LIST_READY_STATUS_READY")}}); }},
+        {"ListDatabaseNamesReq",
+         [](const Request& r) {
+             std::vector<Value> names;
+             for (const std::string& n : edb_names(r.handle)) names.push_back(S(n));
+             int32_t count = static_cast<int32_t>(names.size());
+             return O("ListDatabaseNamesRsp",
+                      {{"result", O(std::string(kEdb) + "types.edb.ListDatabaseNames",
+                                    {{"listId", I(r.handle)}, {"count", I(count)}, {"offset", I(0)}, {"names", A(names)}})}});
+         }},
+        {"CreateConnectionByIndexReq",
+         [](const Request& r) {
+             std::vector<std::string> names = edb_names(r.handle);
+             int64_t k = r.fields.int_of("index", -1);
+             if (k < 0 || k >= static_cast<int64_t>(names.size())) return O("ConnectionResultRsp", {{"result__H", I(0)}});
+             return O("ConnectionResultRsp", {{"result__H", I(edb_connect(names[static_cast<size_t>(k)]))}});
+         }},
+        {"CreateConnectionByNameReq",
+         [](const Request& r) {
+             std::string name = r.fields.str_of("name");
+             std::vector<std::string> names = edb_names(r.handle);
+             if (std::find(names.begin(), names.end(), name) == names.end()) return O("ConnectionResultRsp", {{"result__H", I(0)}});
+             return O("ConnectionResultRsp", {{"result__H", I(edb_connect(name))}});
+         }},
+        {"GetConnectionStatusReq", [](const Request&) { return O("IntResultRsp", {{"result", I(1)}}); }},   // opened
+        {"DestroyConnectionReq",
+         [](const Request& r) {
+             std::lock_guard<std::mutex> lock(g_edb_mutex);
+             int32_t c = static_cast<int32_t>(r.fields.int_of("connection__H"));
+             g_edb_connections.erase(c);
+             for (auto it = g_edb_statements.begin(); it != g_edb_statements.end();)
+                 it = it->second.connection == c ? g_edb_statements.erase(it) : std::next(it);
+             return Value();
+         }},
+        {"CreatePredefinedStatementReq",
+         [](const Request& r) {
+             int32_t h = next_handle();
+             std::lock_guard<std::mutex> lock(g_edb_mutex);
+             EdbStatement& st = g_edb_statements[h];
+             st.connection = r.handle;
+             st.name = r.fields.str_of("name");
+             return O("PredefinedStatementResultRsp", {{"result__H", I(h)}});
+         }},
+        {"CreatePredefinedStatementWithIdReq",
+         [](const Request& r) {
+             int32_t h = next_handle();
+             std::lock_guard<std::mutex> lock(g_edb_mutex);
+             EdbStatement& st = g_edb_statements[h];
+             st.connection = r.handle;
+             st.name = r.fields.str_of("name");
+             st.request_id = static_cast<int32_t>(r.fields.int_of("requestId", -1));
+             return O("PredefinedStatementResultRsp", {{"result__H", I(h)}});
+         }},
+        {"DestroyPredefinedStatementReq",
+         [](const Request& r) {
+             std::lock_guard<std::mutex> lock(g_edb_mutex);
+             g_edb_statements.erase(static_cast<int32_t>(r.fields.int_of("name__H")));
+             return Value();
+         }},
+        {"ReinitReq",
+         [](const Request& r) {
+             std::lock_guard<std::mutex> lock(g_edb_mutex);
+             auto it = g_edb_statements.find(r.handle);
+             if (it != g_edb_statements.end()) {
+                 it->second.params.clear();
+                 it->second.status = "NAV_STMT_STATUS_IDLE";
+             }
+             return Value();
+         }},
+        {"ResetStatementReq",
+         [](const Request& r) {
+             std::lock_guard<std::mutex> lock(g_edb_mutex);
+             auto it = g_edb_statements.find(r.handle);
+             if (it != g_edb_statements.end()) it->second.status = "NAV_STMT_STATUS_IDLE";
+             return Value();
+         }},
+        {"SetParameterByIndexReq",
+         [](const Request& r) {
+             std::lock_guard<std::mutex> lock(g_edb_mutex);
+             auto it = g_edb_statements.find(r.handle);
+             if (it != g_edb_statements.end())
+                 it->second.params[static_cast<int32_t>(r.fields.int_of("index"))] = r.fields.str_of("value");
+             return Value();
+         }},
+        {"SetAllParametersReq",
+         [](const Request& r) {
+             std::lock_guard<std::mutex> lock(g_edb_mutex);
+             auto it = g_edb_statements.find(r.handle);
+             if (it != g_edb_statements.end()) {
+                 it->second.params.clear();
+                 int32_t k = 0;
+                 for (const EntityItem& p : entity_items(r.fields.str_of("values"))) {
+                     if (p.kind == EntityItem::Ent && !p.s.empty()) it->second.params[k] = p.s;
+                     ++k;
+                 }
+             }
+             return Value();
+         }},
+        {"GetAllParametersReq",
+         [](const Request& r) {
+             std::lock_guard<std::mutex> lock(g_edb_mutex);
+             auto it = g_edb_statements.find(r.handle);
+             return O("EntityResultRsp", {{"result", S(it == g_edb_statements.end() ? std::string() : edb_all_params(it->second))}});
+         }},
+        {"CreateQueryIdReq", [](const Request&) { return O("IntResultRsp", {{"result", I(next_handle())}}); }},
+        {"GetRequestIdReq",
+         [](const Request& r) {
+             std::lock_guard<std::mutex> lock(g_edb_mutex);
+             auto it = g_edb_statements.find(r.handle);
+             return O("IntResultRsp", {{"result", I(it == g_edb_statements.end() ? -1 : it->second.request_id)}});
+         }},
+        {"GetStatusReq",
+         [](const Request& r) {
+             std::lock_guard<std::mutex> lock(g_edb_mutex);
+             auto it = g_edb_statements.find(r.handle);
+             return O("StatusSetResultRsp", {{"result", E(it == g_edb_statements.end() ? "NAV_STMT_STATUS_INVALID" : it->second.status)}});
+         }},
+        {"BeginExecuteReq",
+         [](const Request& r) {
+             int32_t id = next_handle();
+             edb_begin(r.handle, id, static_cast<int32_t>(r.fields.int_of("numberOfSteps", 200)));
+             return O("IntResultRsp", {{"result", I(id)}});
+         }},
+        {"BeginExecuteQReq",
+         [](const Request& r) {
+             int32_t id = static_cast<int32_t>(r.fields.int_of("queryId"));
+             edb_begin(r.handle, id, static_cast<int32_t>(r.fields.int_of("numberOfSteps", 200)));
+             return O("IntResultRsp", {{"result", I(id)}});
+         }},
+        {"ExecuteReq",
+         [](const Request& r) {
+             Value res = edb_result(r.handle, -1, false);
+             return O("ExecuteResultRsp", {{"result", res.null() ? O(std::string(kEdb) + "types.edb.ExecuteResult",
+                                                                    {{"statementStatus", E("NAV_STMT_STATUS_INVALID")}})
+                                                                 : res}});
          }},
     };
     return h;
@@ -1307,8 +1611,115 @@ int route_check(int argc, char** argv) {
     return 0;
 }
 
+// navserver --sql <disc> <query> [blob bytes]: rows of POI.DB3, printed (a look into the database)
+int sql_check(int argc, char** argv) {
+    std::string error, path;
+    uint64_t offset = 0;
+    if (argc < 4 || !g_disc.open(argv[2], error)) { fprintf(stderr, "sql: %s\n", error.c_str()); return 1; }
+    Bytes f = g_disc.file("EDB/POI/POI.DB3");
+    if (!f || !g_disc.locate("EDB/POI/POI.DB3", path, offset)) { fprintf(stderr, "sql: no POI.DB3\n"); return 1; }
+    rc_db* db = rc_db_open(path.c_str(), static_cast<int64_t>(offset), static_cast<int64_t>(f.size));
+    rc_rows* r = db ? rc_db_query(db, argv[3], nullptr, 0) : nullptr;
+    if (!r) { fprintf(stderr, "sql: %s\n", db ? rc_db_error(db) : "cannot open"); return 1; }
+    size_t blob_max = argc > 4 ? static_cast<size_t>(std::atoi(argv[4])) : 64;
+    int64_t rows, cols;
+    rc_rows_shape(r, &rows, &cols);
+    const int8_t* types = rc_rows_types(r);
+    const int64_t* ints = rc_rows_ints(r);
+    const double* floats = rc_rows_floats(r);
+    const int64_t* off = rc_rows_offsets(r);
+    const char* data = rc_rows_data(r);
+    for (int64_t i = 0; i < rows; ++i) {
+        for (int64_t c = 0; c < cols; ++c) {
+            int64_t k = i * cols + c;
+            if (c) printf(" | ");
+            switch (types[k]) {
+                case 0: printf("NULL"); break;
+                case 1: printf("%lld", static_cast<long long>(ints[k])); break;
+                case 2: printf("%g", floats[k]); break;
+                case 3: printf("%.*s", static_cast<int>(off[k + 1] - off[k]), data + off[k]); break;
+                default: {
+                    size_t n = static_cast<size_t>(off[k + 1] - off[k]);
+                    printf("blob[%zu] ", n);
+                    for (size_t b = 0; b < n && b < blob_max; ++b) {
+                        unsigned char ch = static_cast<unsigned char>(data[off[k] + static_cast<int64_t>(b)]);
+                        if (ch >= 32 && ch < 127) putchar(ch);
+                        else printf("\\x%02x", ch);
+                    }
+                }
+            }
+        }
+        putchar('\n');
+    }
+    rc_rows_free(r);
+    rc_db_close(db);
+    return 0;
+}
+
+// an entity, readable (for --edb)
+void print_entity(const std::string& e, int depth, size_t& budget) {
+    for (const EntityItem& it : entity_items(e)) {
+        if (budget == 0) return;
+        --budget;
+        printf("%*s", depth * 2, "");
+        switch (it.kind) {
+            case EntityItem::Null: printf("null\n"); break;
+            case EntityItem::Bool: printf("%s\n", it.i ? "true" : "false"); break;
+            case EntityItem::Int: case EntityItem::Long: case EntityItem::Distance: printf("%lld\n", static_cast<long long>(it.i)); break;
+            case EntityItem::Str: printf("\"%s\"\n", it.s.c_str()); break;
+            case EntityItem::Blob: printf("blob[%zu]\n", it.s.size()); break;
+            case EntityItem::Ent: printf("{\n"); print_entity(it.s, depth + 1, budget); printf("%*s}\n", depth * 2, ""); break;
+            default: printf("(%zu bytes)\n", it.s.size());
+        }
+    }
+}
+
+// navserver --edb <disc> <statement> <flags> [ids...]: one predefined statement, its rows printed;
+//            --edb <disc> GetPoisAroundPoint <lat> <lon> <radius m> <partition>... [name=<filter>]
+int edb_check(int argc, char** argv) {
+    std::string error, rows;
+    if (argc < 5 || !g_disc.open(argv[2], error) || !g_edb.open(g_disc, error)) { fprintf(stderr, "edb: %s\n", error.c_str()); return 1; }
+    std::map<int32_t, std::string> params;
+    if (std::string(argv[3]) == "GetPoisAroundPoint") {
+        if (argc < 8 || !g_poi.load(g_disc, error)) { fprintf(stderr, "edb: %s\n", error.c_str()); return 1; }
+        g_edb.pois(&g_poi);
+        EntityWriter at, parts, radius, filter, name;
+        at.coordinate(std::atof(argv[4]), std::atof(argv[5]));
+        radius.distance(static_cast<int64_t>(std::atof(argv[6]) * 10));
+        for (int k = 7; k < argc; ++k) {
+            std::string a = argv[k];
+            if (a.rfind("name=", 0) == 0) {
+                filter.integer(1);
+                name.str("%" + a.substr(5) + "%");
+                params[6] = filter.bytes();
+                params[7] = name.bytes();
+            } else {
+                parts.integer(std::atoll(argv[k]));
+            }
+        }
+        params[0] = at.bytes();
+        params[1] = parts.bytes();
+        params[2] = radius.bytes();
+    } else {
+        EntityWriter ids, flags;
+        for (int k = 5; k < argc; ++k) ids.integer(std::atoll(argv[k]));
+        flags.integer(std::atoll(argv[4]));
+        params[0] = ids.bytes();
+        params[1] = flags.bytes();
+    }
+    auto t0 = std::chrono::steady_clock::now();
+    if (!g_edb.execute(argv[3], params, 20, rows, error)) { fprintf(stderr, "edb: %s\n", error.c_str()); return 1; }
+    double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    printf("%zu rows, %zu bytes, %.0f ms\n", entity_items(rows).size(), rows.size(), ms);
+    size_t budget = 60;
+    print_entity(rows, 0, budget);
+    return 0;
+}
+
 int main(int argc, char** argv) {
     if (argc > 1 && std::string(argv[1]) == "--route") return route_check(argc, argv);
+    if (argc > 1 && std::string(argv[1]) == "--edb") return edb_check(argc, argv);
+    if (argc > 1 && std::string(argv[1]) == "--sql") return sql_check(argc, argv);
     if (argc < 4) {
         fprintf(stderr, "usage: navserver <log file> <protocol table> <map disc folder or ISO> [lat lon] [--map-config <file>]\n");
         return 2;
@@ -1334,6 +1745,7 @@ int main(int argc, char** argv) {
         g_car.lat = std::atof(pos[0].c_str());
         g_car.lon = std::atof(pos[1].c_str());
     }
+    if (!g_edb.open(g_disc, error)) logf("extensions database: %s\n", error.c_str());
     bool fea = g_fea.open(g_disc);
     logf("background map (eeuz.fea): %s, %d layers\n", fea ? "read" : "missing", static_cast<int>(g_fea.layers().size()));
     g_map.start(&g_net, fea ? &g_fea : nullptr, map_config, [](const std::string& m) { logf("%s\n", m.c_str()); });
@@ -1350,6 +1762,7 @@ int main(int argc, char** argv) {
         if (g_poi.load(g_disc, error)) {
             logf("points of interest loaded: %zu\n", g_poi.lon().size());
             g_map.pois(&g_poi);
+            g_edb.pois(&g_poi);
         } else {
             logf("points of interest: %s\n", error.c_str());
         }

@@ -1,3 +1,5 @@
+// Copyright (c) 2026 Kristiyan (krcenov) - RNS510 Firmware Host, https://github.com/krcenov/RNS510-Firmware-Host
+// Licensed under the PolyForm Noncommercial License 1.0.0 (see LICENSE).
 // rns510tiles -- the router's tiles straight from the parcel bytes: one
 // decompressed map tile -> the graph edges the route search needs (end keys,
 // lengths, directions, class, toll, speeds, simple turn bans, "runs along a

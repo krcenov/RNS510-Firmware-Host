@@ -1,4 +1,6 @@
 #!/bin/sh
+# Copyright (c) 2026 Kristiyan (krcenov) - RNS510 Firmware Host, https://github.com/krcenov/RNS510-Firmware-Host
+# Licensed under the PolyForm Noncommercial License 1.0.0 (see LICENSE).
 # From the navigation main menu: New destination > Address > city SOF... > SOFIA >
 # street VITOS... > VITOSHA > start guidance (taps on the firmware's screen).
 T=$(cd "$(dirname "$0")" && pwd)/tap.sh

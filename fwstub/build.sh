@@ -1,4 +1,6 @@
 #!/bin/sh
+# Copyright (c) 2026 Kristiyan (krcenov) - RNS510 Firmware Host, https://github.com/krcenov/RNS510-Firmware-Host
+# Licensed under the PolyForm Noncommercial License 1.0.0 (see LICENSE).
 # Build fwstub.jar (the agent, the Java 2D image manager, the replacement bodies) into the sandbox.
 set -e
 cd "$(dirname "$0")"

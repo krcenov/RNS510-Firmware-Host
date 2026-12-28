@@ -1,4 +1,6 @@
 @echo off
+rem Copyright (c) 2026 Kristiyan (krcenov) - RNS510 Firmware Host, https://github.com/krcenov/RNS510-Firmware-Host
+rem Licensed under the PolyForm Noncommercial License 1.0.0 (see LICENSE).
 rem Boot the firmware's Java application from the sandbox drive R: (R:\ = the unit's root).
 R:
 cd \tffs0\data

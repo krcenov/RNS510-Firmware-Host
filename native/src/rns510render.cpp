@@ -1,3 +1,5 @@
+// Copyright (c) 2026 Kristiyan (krcenov) - RNS510 Firmware Host, https://github.com/krcenov/RNS510-Firmware-Host
+// Licensed under the PolyForm Noncommercial License 1.0.0 (see LICENSE).
 // rns510render.cpp -- drawing for the firmware menus (hmi_firmware.HmiSkin.render):
 // skin images laid over the screen picture in place.
 #include "rns510core.h"

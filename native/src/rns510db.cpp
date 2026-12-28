@@ -1,3 +1,5 @@
+// Copyright (c) 2026 Kristiyan (krcenov) - RNS510 Firmware Host, https://github.com/krcenov/RNS510-Firmware-Host
+// Licensed under the PolyForm Noncommercial License 1.0.0 (see LICENSE).
 // rns510db -- SQLite databases read in place (e.g. POI.DB3 inside the map
 // ISO) through a read-only VFS over a byte range of a file: only the pages a
 // query needs are read, no copy of the database. See rns510core.h.

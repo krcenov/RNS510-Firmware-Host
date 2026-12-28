@@ -1,3 +1,5 @@
+// Copyright (c) 2026 Kristiyan (krcenov) - RNS510 Firmware Host, https://github.com/krcenov/RNS510-Firmware-Host
+// Licensed under the PolyForm Noncommercial License 1.0.0 (see LICENSE).
 // rns510loads -- the big loads after the disc opens: POI coordinates,
 // eeuz.prd's house-number ranges in one pass, and eeu.rd's distinct street
 // names. See rns510core.h.

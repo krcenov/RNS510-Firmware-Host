@@ -1,3 +1,5 @@
+// Copyright (c) 2026 Kristiyan (krcenov) - RNS510 Firmware Host, https://github.com/krcenov/RNS510-Firmware-Host
+// Licensed under the PolyForm Noncommercial License 1.0.0 (see LICENSE).
 // rns510inflate -- FLAT_COMPRESSED blocks (zlib streams) inflated on all
 // cores. See rns510core.h.
 #include "rns510core.h"

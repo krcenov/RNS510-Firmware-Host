@@ -1,3 +1,5 @@
+# Copyright (c) 2026 Kristiyan (krcenov) - RNS510 Firmware Host, https://github.com/krcenov/RNS510-Firmware-Host
+# Licensed under the PolyForm Noncommercial License 1.0.0 (see LICENSE).
 cmake_minimum_required(VERSION 3.16)
 project(rns510core C CXX)
 
@@ -35,7 +37,7 @@ endif()
 
 # stand-in for the navigation engine (navcore) the firmware's Java HMI talks to over TCP
 add_executable(navserver src/navserver/navserver.cpp src/navserver/proto.cpp src/navserver/disc.cpp
-  src/navserver/address.cpp src/navserver/route.cpp src/navserver/mapview.cpp src/navserver/fea.cpp src/navserver/poi.cpp)
+  src/navserver/address.cpp src/navserver/route.cpp src/navserver/mapview.cpp src/navserver/fea.cpp src/navserver/poi.cpp src/navserver/edb.cpp)
 target_include_directories(navserver PRIVATE src)
 target_link_libraries(navserver PRIVATE rns510core)
 if(MSVC)

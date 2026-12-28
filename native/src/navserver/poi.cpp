@@ -1,3 +1,5 @@
+// Copyright (c) 2026 Kristiyan (krcenov) - RNS510 Firmware Host, https://github.com/krcenov/RNS510-Firmware-Host
+// Licensed under the PolyForm Noncommercial License 1.0.0 (see LICENSE).
 #include "poi.h"
 
 #include <algorithm>
@@ -29,12 +31,16 @@ bool PoiData::load(Disc& disc, std::string& error) {
         if (db) rc_db_close(db);
         return false;
     }
-    // every POI: position and partition
-    rc_cols* c = rc_db_columns(db, "SELECT ifnull(Coordinate, 0), ifnull(PoiPartition_ID, -1) FROM Poi_BaseAttributes", "ii");
+    // every POI: id, position and partition (in Poi_ID order)
+    rc_cols* c = rc_db_columns(db,
+                               "SELECT Poi_ID, ifnull(Coordinate, 0), ifnull(PoiPartition_ID, -1) FROM Poi_BaseAttributes ORDER BY Poi_ID",
+                               "iii");
     if (c) {
         int64_t n = rc_cols_nrows(c);
-        const int64_t* coord = rc_cols_ints(c, 0);
-        const int64_t* part = rc_cols_ints(c, 1);
+        const int64_t* ids = rc_cols_ints(c, 0);
+        const int64_t* coord = rc_cols_ints(c, 1);
+        const int64_t* part = rc_cols_ints(c, 2);
+        id_.assign(ids, ids + n);
         lon_.resize(static_cast<size_t>(n));
         lat_.resize(static_cast<size_t>(n));
         rc_morton_decode(coord, n, lon_.data(), lat_.data());
@@ -99,6 +105,34 @@ std::vector<int64_t> PoiData::in_box(double lon0, double lon1, double lat0, doub
                 out.push_back(i);
             }
         }
+    return out;
+}
+
+int64_t PoiData::index_of(int64_t poi_id) const {
+    if (!ready_) return -1;
+    auto it = std::lower_bound(id_.begin(), id_.end(), poi_id);
+    return it != id_.end() && *it == poi_id ? static_cast<int64_t>(it - id_.begin()) : -1;
+}
+
+std::vector<std::pair<double, int64_t>> PoiData::around(double lat, double lon, double radius_m,
+                                                        const std::vector<int64_t>& partitions) const {
+    std::vector<std::pair<double, int64_t>> out;
+    if (!ready_ || partitions.empty()) return out;
+    constexpr double kMetresPerDegree = 111320.0;
+    double coslat = std::max(0.01, std::cos(lat * 3.14159265358979 / 180));
+    double dlat = radius_m / kMetresPerDegree, dlon = dlat / coslat;
+    auto a = cell(lon - dlon, lat - dlat), b = cell(lon + dlon, lat + dlat);
+    for (auto it = grid_.lower_bound({a.first, a.second}); it != grid_.end() && it->first.first <= b.first; ++it) {
+        if (it->first.second < a.second || it->first.second > b.second) continue;
+        for (int64_t i : it->second) {
+            size_t s = static_cast<size_t>(i);
+            if (!std::binary_search(partitions.begin(), partitions.end(), partition_[s])) continue;
+            double x = (lon_[s] - lon) * coslat, y = lat_[s] - lat;
+            double d = std::sqrt(x * x + y * y) * kMetresPerDegree;
+            if (d <= radius_m) out.push_back({d, i});
+        }
+    }
+    std::sort(out.begin(), out.end());
     return out;
 }
 

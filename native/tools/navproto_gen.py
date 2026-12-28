@@ -1,3 +1,5 @@
+# Copyright (c) 2026 Kristiyan (krcenov) - RNS510 Firmware Host, https://github.com/krcenov/RNS510-Firmware-Host
+# Licensed under the PolyForm Noncommercial License 1.0.0 (see LICENSE).
 """Protocol table for native/src/navserver (the navigation engine stand-in),
 read from the firmware's own navigation API (decompiled vdo/nav/api: message
 classes, client proxies and their futures).

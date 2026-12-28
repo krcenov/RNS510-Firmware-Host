@@ -1,3 +1,5 @@
+// Copyright (c) 2026 Kristiyan (krcenov) - RNS510 Firmware Host, https://github.com/krcenov/RNS510-Firmware-Host
+// Licensed under the PolyForm Noncommercial License 1.0.0 (see LICENSE).
 // rns510route -- the router's A* search (rns510_route.Router._leg /
 // _mp0_path) over the map tiles; a tile is read from the map files
 // (rns510tiles.cpp) when the search first reaches its cell. Costs,

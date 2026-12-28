@@ -1,3 +1,5 @@
+// Copyright (c) 2026 Kristiyan (krcenov) - RNS510 Firmware Host, https://github.com/krcenov/RNS510-Firmware-Host
+// Licensed under the PolyForm Noncommercial License 1.0.0 (see LICENSE).
 // eeuz.fea (FEATURE_COMPRESSED): the background map -- seas, lakes, rivers, forests,
 // parks, built-up areas, islands, airports, borders, railways. Per detail layer a grid
 // of parcels (zlib unless stored plain); a parcel holds features as int16 delta chains

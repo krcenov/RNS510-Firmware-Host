@@ -1,3 +1,5 @@
+// Copyright (c) 2026 Kristiyan (krcenov) - RNS510 Firmware Host, https://github.com/krcenov/RNS510-Firmware-Host
+// Licensed under the PolyForm Noncommercial License 1.0.0 (see LICENSE).
 // Points of interest from the disc's EDB/POI/POI.DB3 (SQLite, read in place in the
 // ISO): every POI's position (Coordinate: a 64-bit Morton code) and partition (its
 // category), each partition's zoom limit (MapZoomLevel, metres) and icon (the PNG of
@@ -32,9 +34,16 @@ public:
     const std::vector<double>& lat() const { return lat_; }
     const std::vector<int64_t>& partition() const { return partition_; }
     const PoiIcon* icon(int64_t partition) const;
+    int64_t id(int64_t index) const { return id_[static_cast<size_t>(index)]; }   // Poi_ID
+    int64_t index_of(int64_t poi_id) const;                                      // -1: none
+    // POIs of the given partitions (sorted) within radius_m of a point, nearest first:
+    // (distance in metres, index)
+    std::vector<std::pair<double, int64_t>> around(double lat, double lon, double radius_m,
+                                                   const std::vector<int64_t>& partitions) const;
 
 private:
     std::atomic<bool> ready_{false};
+    std::vector<int32_t> id_;
     std::vector<double> lon_, lat_;
     std::vector<int64_t> partition_;
     std::map<int64_t, int64_t> zoom_m_;          // partition -> MapZoomLevel

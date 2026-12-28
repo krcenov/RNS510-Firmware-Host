@@ -1,3 +1,5 @@
+// Copyright (c) 2026 Kristiyan (krcenov) - RNS510 Firmware Host, https://github.com/krcenov/RNS510-Firmware-Host
+// Licensed under the PolyForm Noncommercial License 1.0.0 (see LICENSE).
 // Routes for the engine stand-in: the map viewer's route search (rns510_route.py)
 // in C++ over the native core's router (rns510core rc_router_* / rc_rtiles_*).
 // Segment ends are junction coordinates in 1/100000 degree; a junction of a

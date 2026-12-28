@@ -1,3 +1,5 @@
+// Copyright (c) 2026 Kristiyan (krcenov) - RNS510 Firmware Host, https://github.com/krcenov/RNS510-Firmware-Host
+// Licensed under the PolyForm Noncommercial License 1.0.0 (see LICENSE).
 // Address data for destination input, from the map disc (the same sources
 // the map viewer's address entry uses): countries (eeu.ctr), cities
 // (eeu.cty, grouped by their country tag), streets (eeu.rd names inside a

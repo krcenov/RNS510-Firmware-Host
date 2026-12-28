@@ -1,3 +1,5 @@
+// Copyright (c) 2026 Kristiyan (krcenov) - RNS510 Firmware Host, https://github.com/krcenov/RNS510-Firmware-Host
+// Licensed under the PolyForm Noncommercial License 1.0.0 (see LICENSE).
 // rns510draw -- area road naming and map drawing loops (see rns510core.h,
 // "area naming / drawing"). Every function gives bit-identical results to the
 // numpy code it replaced (same float operations in the same order).

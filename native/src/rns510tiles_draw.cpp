@@ -1,3 +1,5 @@
+// Copyright (c) 2026 Kristiyan (krcenov) - RNS510 Firmware Host, https://github.com/krcenov/RNS510-Firmware-Host
+// Licensed under the PolyForm Noncommercial License 1.0.0 (see LICENSE).
 // rns510tiles_draw -- one decompressed map tile -> the drawing arrays of
 // map_compressed_reader.build_tile_arrays_from_parcel(): the segments with
 // two or more points, their packed points (degrees), end nodes, eeu.si
