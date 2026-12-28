@@ -1,4 +1,5 @@
 #include "mapview.h"
+#include "fea.h"
 
 #define NOMINMAX
 #include <windows.h>
@@ -14,6 +15,7 @@
 #include <mutex>
 #include <sstream>
 #include <thread>
+#include <tuple>
 
 namespace nav {
 
@@ -37,6 +39,10 @@ constexpr int kDesignClasses = 5;          // the firmware's road design classes
 constexpr int kFerry = kDesignClasses;     // and ferries
 constexpr int kTileNewPerFrame = 48;       // tiles decoded per frame (a wide view fills in over frames)
 constexpr size_t kGeometryCache = 3000;
+constexpr double kTilt = 52.0, kFovY = 40.0;
+constexpr double kFarViews = 3.5;              // 2.5D: how far ahead is drawn, in view heights
+constexpr int kFeaNewPerFrame = 96;            // background parcels decoded per frame
+constexpr int64_t kFeaMaxParcels = 2500;       // more in one view: not drawn   // 2.5D: the map plane's tilt and the camera's field of view (degrees)
 
 template <class T> void release(T*& p) {
     if (p) p->Release();
@@ -58,6 +64,7 @@ int design_class(int klass) {
 }
 
 struct Colours {
+    std::map<std::string, D2D1_COLOR_F> config;   // "/Feature/Lake/Areacolor" -> colour
     D2D1_COLOR_F background = D2D1::ColorF(0xd8e0d0);
     D2D1_COLOR_F line[kDesignClasses + 1], outline[kDesignClasses + 1];
     D2D1_COLOR_F route = D2D1::ColorF(0x1c8bfe), route_outline = D2D1::ColorF(0x204098);
@@ -100,6 +107,8 @@ void read_colours(const std::string& path, Colours& c) {
             values[p] = x.substr(a, e - a);
         }
     }
+    for (auto& kv : values)
+        if (kv.first.compare(0, 14, "/Map/MapConfig") == 0) c.config[kv.first.substr(14)] = argb(kv.second);
     auto get = [&](const std::string& p, D2D1_COLOR_F& out) {
         auto it = values.find("/Map/MapConfig" + p);
         if (it != values.end()) out = argb(it->second);
@@ -112,6 +121,48 @@ void read_colours(const std::string& path, Colours& c) {
     get("/Feature/Ferry/Linecolor", c.line[kFerry]);
     c.outline[kFerry] = c.line[kFerry];
 }
+
+// eeuz.fea feature types: drawing order (areas bottom to top, then lines) and the map
+// configuration's colour for them (its feature names; built-in where it has none).
+struct FeaStyle {
+    int type;
+    const char* config;     // "/Feature/<name>/..."
+    uint32_t fallback;
+    float width;            // lines: pixels
+};
+const FeaStyle kAreas[] = {
+    {125, "/Feature/Ocean/Areacolor", 0x80a8c8, 0}, {11, "/Feature/Island/Areacolor", 0xd8e0d0, 0},
+    {110, "/Feature/Island/Areacolor", 0xd8e0d0, 0}, {80, "/Feature/Bay/Areacolor", 0x80a8c8, 0},
+    {10, "/Feature/Nationalpark/Areacolor", 0x90c090, 0}, {12, "/Feature/Statepark/Areacolor", 0x90c090, 0},
+    {14, "/Feature/Wood/Areacolor", 0x90c090, 0}, {35, "/Feature/City/Areacolor", 0xc8b898, 0},
+    {55, "/Feature/Citypark/Areacolor", 0x88a870, 0}, {207, "/Feature/Industry/Areacolor", 0xb4b4b4, 0},
+    {201, "/Feature/Hospital/Areacolor", 0xa8a8a8, 0}, {202, "/Feature/Parkinglot/Areacolor", 0xa09070, 0},
+    {203, "/Feature/Parkinggarage/Areacolor", 0xa09070, 0}, {204, "/Feature/Golfcourse/Areacolor", 0x88a870, 0},
+    {206, "/Feature/Shopping/Areacolor", 0xa09070, 0}, {208, "/Feature/University/Areacolor", 0xa09070, 0},
+    {210, "/Feature/Sport/Areacolor", 0xa09070, 0}, {211, "/Feature/Cemetery/Areacolor", 0x88a870, 0},
+    {214, "/Feature/Beach/Areacolor", 0xd0df93, 0}, {150, "/Feature/Airport/Areacolor", 0x989898, 0},
+    {155, "/Feature/Airport/Areacolor", 0x989898, 0}, {75, "/Feature/Lake/Areacolor", 0x80a8c8, 0},
+    {90, "/Feature/River/Areacolor", 0x80a8c8, 0}, {95, "/Feature/Canal/Areacolor", 0x80a8c8, 0},
+};
+const FeaStyle kLines[] = {
+    {95, "/Feature/Canal/Linecolor", 0x80a8c8, 1.5f}, {90, "/Feature/River/Linecolor", 0x80a8c8, 2.0f},
+    {200, "/Feature/Railway/Outlinecolor", 0x787878, 2.0f}, {183, "/Feature/Countryborder/Linecolor", 0x484810, 1.5f},
+};
+
+// One fea parcel as geometry: per (category, type, scale flags) a path, in metres from
+// the parcel's first point.
+struct FeaGeometry {
+    double lon0 = 0, lat0 = 0;
+    struct Group {
+        int category, type, flags;
+        ID2D1PathGeometry* path;
+    };
+    std::vector<Group> groups;
+    ~FeaGeometry() {
+        for (auto& gr : groups) release(gr.path);
+    }
+};
+using FeaGeometryP = std::shared_ptr<FeaGeometry>;
 
 // A tile's roads as Direct2D geometry, one path per design class, in metres from the
 // tile's origin (east, south).
@@ -132,9 +183,32 @@ struct State {
     uint64_t route_version = 0;
     bool dirty = true;
     RoadNet* net = nullptr;
+    const FeaFile* fea = nullptr;
     Colours colours;
 };
 State g;
+
+// One view's drawing parameters.
+struct Frame {
+    double mpp = 1, clat = 0, clon = 0, kx = 1;
+    int64_t denominator = 0;
+    float ax = 0, ay = 0, rot = 0;
+    int layer = 0;
+    double lon0 = 0, lon1 = 0, lat0 = 0, lat1 = 0;   // the tiles' box
+    // metres from (lon, lat) of a geometry's origin -> flat view pixels
+    D2D1::Matrix3x2F view_of(double lon, double lat) const {
+        float dx = static_cast<float>((lon - clon) * kx), dy = static_cast<float>(-(lat - clat) * kMPerDeg);
+        return D2D1::Matrix3x2F::Translation(dx, dy) * D2D1::Matrix3x2F::Scale(static_cast<float>(1 / mpp), static_cast<float>(1 / mpp)) *
+               D2D1::Matrix3x2F::Rotation(rot) * D2D1::Matrix3x2F::Translation(ax, ay);
+    }
+    void set_box(double reach_m) {
+        double dlat = reach_m / kMPerDeg, dlon = reach_m / kx;
+        lon0 = clon - dlon;
+        lon1 = clon + dlon;
+        lat0 = clat - dlat;
+        lat1 = clat + dlat;
+    }
+};
 
 class Renderer {
 public:
@@ -145,7 +219,10 @@ private:
     void place();
     void render();
     void draw_view(ID2D1DeviceContext* dc, const ViewState& v, RECT screen, int64_t& budget);
+    void draw_map(ID2D1DeviceContext* t, const Frame& f, const D2D1::Matrix3x2F& place, int64_t& budget);
     GeometryP geometry(int layer, int64_t id, int64_t& budget);
+    FeaGeometryP fea_geometry(int layer, int ix, int iy, int64_t& budget);
+    void draw_features(ID2D1DeviceContext* t, const Frame& f, const D2D1::Matrix3x2F& place, ID2D1SolidColorBrush* brush, int64_t& budget);
     ID2D1PathGeometry* polyline_geometry(const std::vector<Pt>& pts, double lon0, double lat0);
 
     HWND wnd_ = nullptr, screen_ = nullptr;
@@ -154,10 +231,16 @@ private:
     ID2D1StrokeStyle1* stroke_ = nullptr;
     std::map<std::pair<int, int64_t>, std::list<std::pair<std::pair<int, int64_t>, GeometryP>>::iterator> index_;
     std::list<std::pair<std::pair<int, int64_t>, GeometryP>> lru_;
+    std::map<std::tuple<int, int, int>, std::list<std::pair<std::tuple<int, int, int>, FeaGeometryP>>::iterator> fea_index_;
+    std::list<std::pair<std::tuple<int, int, int>, FeaGeometryP>> fea_lru_;
     ID2D1PathGeometry* route_ = nullptr;
     uint64_t route_version_ = ~0ull;
     double route_lon0_ = 0, route_lat0_ = 0;
     bool more_ = false;   // tiles left to load: draw again soon
+    int64_t fea_budget_ = 0;
+    ID2D1BitmapRenderTarget* flat_ = nullptr;   // 2.5D: the flat map before the projection
+    ID2D1DeviceContext* flat_dc_ = nullptr;
+    D2D1_SIZE_U flat_size_ = {0, 0};
 };
 
 LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM w, LPARAM l) {
@@ -345,79 +428,244 @@ void Renderer::render() {
     }
     more_ = false;
     int64_t budget = kTileNewPerFrame;
+    fea_budget_ = kFeaNewPerFrame;
     dc->BeginDraw();
     dc->SetTransform(D2D1::Matrix3x2F::Identity());
     dc->Clear(D2D1::ColorF(0, 0, 0));
     for (const ViewState& v : views) draw_view(dc, v, sr, budget);
-    if (dc->EndDraw() == static_cast<HRESULT>(D2DERR_RECREATE_TARGET)) release(target_);
+    if (dc->EndDraw() == static_cast<HRESULT>(D2DERR_RECREATE_TARGET)) {
+        release(flat_dc_);
+        release(flat_);
+        flat_size_ = {0, 0};
+        release(target_);
+    }
     release(dc);
 }
 
-void Renderer::draw_view(ID2D1DeviceContext* dc, const ViewState& v, RECT screen, int64_t& budget) {
-    const float x0 = static_cast<float>(v.left - screen.left), y0 = static_cast<float>(v.top - screen.top);
-    const float w = static_cast<float>(v.right - v.left), h = static_cast<float>(v.bottom - v.top);
-    const int step = std::max(0, std::min(kMapScaleCount - 1, v.scale));
-    const double mpp = kMapScales[step].denominator * kScreenHeightM / 480.0;   // metres per pixel
-    double clat, clon, heading;
-    {
-        std::lock_guard<std::mutex> lock(g.m);
-        clat = g.car_lat;
-        clon = g.car_lon;
-        heading = g.car_heading;
+// The flat map of a view into `t`: geo point -> pixel = view_of(...) * place.
+FeaGeometryP Renderer::fea_geometry(int layer, int ix, int iy, int64_t& budget) {
+    auto key = std::make_tuple(layer, ix, iy);
+    auto it = fea_index_.find(key);
+    if (it != fea_index_.end()) {
+        fea_lru_.splice(fea_lru_.begin(), fea_lru_, it->second);
+        return it->second->second;
     }
-    if (!v.follow && v.has_center) {
-        clat = v.center_lat;
-        clon = v.center_lon;
+    if (budget <= 0) {
+        more_ = true;
+        return nullptr;
     }
-    // the anchor: where the centre point is drawn (the car symbol in vehicle follow)
-    const float ax = x0 + (v.follow && v.car_x >= 0 ? static_cast<float>(v.car_x) : w / 2);
-    const float ay = y0 + (v.follow && v.car_y >= 0 ? static_cast<float>(v.car_y) : h / 2);
-    const float rot = v.north_up ? 0.0f : static_cast<float>(-heading);
-    const double kx = kMPerDeg * std::cos(clat * kPi / 180), ky = kMPerDeg;
-    auto view_of = [&](double lon0, double lat0) {   // metres from (lon0, lat0) -> view pixels
-        float dx = static_cast<float>((lon0 - clon) * kx), dy = static_cast<float>(-(lat0 - clat) * ky);
-        return D2D1::Matrix3x2F::Translation(dx, dy) * D2D1::Matrix3x2F::Scale(static_cast<float>(1 / mpp), static_cast<float>(1 / mpp)) *
-               D2D1::Matrix3x2F::Rotation(rot) * D2D1::Matrix3x2F::Translation(ax, ay);
-    };
-    dc->PushAxisAlignedClip(D2D1::RectF(x0, y0, x0 + w, y0 + h), D2D1_ANTIALIAS_MODE_ALIASED);
-    dc->SetTransform(D2D1::Matrix3x2F::Identity());
-    ID2D1SolidColorBrush* brush = nullptr;
-    dc->CreateSolidColorBrush(g.colours.background, &brush);
-    dc->FillRectangle(D2D1::RectF(x0, y0, x0 + w, y0 + h), brush);
+    --budget;
+    auto geo = std::make_shared<FeaGeometry>();
+    std::vector<Feature> feats = g.fea->parcel(layer, ix, iy);
+    for (const Feature& ft : feats)
+        if (!ft.pts.empty()) {
+            geo->lon0 = ft.pts[0].lon;
+            geo->lat0 = ft.pts[0].lat;
+            break;
+        }
+    const double kx = kMPerDeg * std::cos(geo->lat0 * kPi / 180), ky = kMPerDeg;
+    std::map<std::tuple<int, int, int>, ID2D1GeometrySink*> sinks;
+    for (const Feature& ft : feats) {
+        if (ft.category != kFeaPoly && ft.category != kFeaLine) continue;
+        auto gk = std::make_tuple(static_cast<int>(ft.category), static_cast<int>(ft.type), static_cast<int>(ft.scale_flags));
+        ID2D1GeometrySink*& sink = sinks[gk];
+        if (!sink) {
+            ID2D1PathGeometry* path = nullptr;
+            factory_->CreatePathGeometry(&path);
+            path->Open(&sink);
+            sink->SetFillMode(D2D1_FILL_MODE_ALTERNATE);
+            geo->groups.push_back({ft.category, ft.type, ft.scale_flags, path});
+        }
+        bool area = ft.category == kFeaPoly;
+        for (const auto& part : ft.parts) {
+            if (part.second - part.first < (area ? 3u : 2u)) continue;
+            auto pt = [&](const Pt& p) {
+                return D2D1::Point2F(static_cast<float>((p.lon - geo->lon0) * kx), static_cast<float>(-(p.lat - geo->lat0) * ky));
+            };
+            sink->BeginFigure(pt(ft.pts[part.first]), area ? D2D1_FIGURE_BEGIN_FILLED : D2D1_FIGURE_BEGIN_HOLLOW);
+            for (size_t k = part.first + 1; k < part.second; ++k) sink->AddLine(pt(ft.pts[k]));
+            sink->EndFigure(area ? D2D1_FIGURE_END_CLOSED : D2D1_FIGURE_END_OPEN);
+        }
+    }
+    for (auto& kv : sinks) {
+        kv.second->Close();
+        release(kv.second);
+    }
+    fea_lru_.emplace_front(key, geo);
+    fea_index_[key] = fea_lru_.begin();
+    if (fea_lru_.size() > kGeometryCache) {
+        fea_index_.erase(fea_lru_.back().first);
+        fea_lru_.pop_back();
+    }
+    return geo;
+}
 
-    // the tiles around the view (its diagonal in every direction: any rotation)
-    const int layer = kMapScales[step].layer;
-    const double reach = std::hypot(w, h) * mpp;
-    const double dlat = reach / ky, dlon = reach / kx;
+// The background map (eeuz.fea): the layer listing this scale, features whose scale flag
+// for it is set; areas, then lines.
+void Renderer::draw_features(ID2D1DeviceContext* t, const Frame& f, const D2D1::Matrix3x2F& place, ID2D1SolidColorBrush* brush,
+                             int64_t& budget) {
+    int layer, bit;
+    if (!g.fea || !g.fea->layer_for_scale(f.denominator, layer, bit)) return;
+    int ix0, iy0, ix1, iy1;
+    if (!g.fea->cells(layer, f.lon0, f.lat0, f.lon1, f.lat1, ix0, iy0, ix1, iy1)) return;
+    if (static_cast<int64_t>(ix1 - ix0 + 1) * (iy1 - iy0 + 1) > kFeaMaxParcels) return;
+    std::vector<FeaGeometryP> parcels;
+    for (int iy = iy0; iy <= iy1; ++iy)
+        for (int ix = ix0; ix <= ix1; ++ix) {
+            FeaGeometryP p = fea_geometry(layer, ix, iy, fea_budget_);
+            if (p) parcels.push_back(p);
+        }
+    auto colour = [&](const FeaStyle& st) {
+        auto it = g.colours.config.find(st.config);
+        return it != g.colours.config.end() ? it->second : D2D1::ColorF(st.fallback);
+    };
+    for (const FeaStyle& st : kAreas) {
+        brush->SetColor(colour(st));
+        for (const FeaGeometryP& p : parcels)
+            for (const auto& gr : p->groups)
+                if (gr.category == kFeaPoly && gr.type == st.type && (gr.flags >> bit & 1)) {
+                    t->SetTransform(f.view_of(p->lon0, p->lat0) * place);
+                    t->FillGeometry(gr.path, brush);
+                }
+    }
+    for (const FeaStyle& st : kLines) {
+        brush->SetColor(colour(st));
+        for (const FeaGeometryP& p : parcels)
+            for (const auto& gr : p->groups)
+                if (gr.category == kFeaLine && gr.type == st.type && (gr.flags >> bit & 1)) {
+                    t->SetTransform(f.view_of(p->lon0, p->lat0) * place);
+                    t->DrawGeometry(gr.path, brush, st.width, stroke_);
+                }
+    }
+    t->SetTransform(D2D1::Matrix3x2F::Identity());
+}
+
+void Renderer::draw_map(ID2D1DeviceContext* t, const Frame& f, const D2D1::Matrix3x2F& place, int64_t& budget) {
+    ID2D1SolidColorBrush* brush = nullptr;
+    t->CreateSolidColorBrush(g.colours.line[0], &brush);
+    draw_features(t, f, place, brush, budget);
     std::vector<GeometryP> tiles;
-    for (int64_t id : g.net->tiles_in_box(layer, clon - dlon, clon + dlon, clat - dlat, clat + dlat)) {
-        GeometryP geo = geometry(layer, id, budget);
+    for (int64_t id : g.net->tiles_in_box(f.layer, f.lon0, f.lon1, f.lat0, f.lat1)) {
+        GeometryP geo = geometry(f.layer, id, budget);
         if (geo) tiles.push_back(geo);
     }
     // widths (pixels) by design class: detailed layers wider
     static const float kWide[kDesignClasses + 1] = {9, 8, 7, 5, 3, 3};
     static const float kNarrow[kDesignClasses + 1] = {5, 4, 3, 2, 1.5f, 2};
-    const float* width = layer <= 1 ? kWide : kNarrow;
+    const float* width = f.layer <= 1 ? kWide : kNarrow;
     for (int pass = 0; pass < 2; ++pass)              // outlines, then the roads over them
         for (int c = kDesignClasses; c >= 0; --c) {    // minor roads first, motorways on top
             const float wpx = width[c] + (pass == 0 ? 2.0f : 0.0f);
             brush->SetColor(pass == 0 ? g.colours.outline[c] : g.colours.line[c]);
             for (const GeometryP& geo : tiles) {
                 if (!geo->path[c]) continue;
-                dc->SetTransform(view_of(geo->lon0, geo->lat0));
-                dc->DrawGeometry(geo->path[c], brush, wpx, stroke_);
+                t->SetTransform(f.view_of(geo->lon0, geo->lat0) * place);
+                t->DrawGeometry(geo->path[c], brush, wpx, stroke_);
             }
         }
-    // the guided route
-    if (route_) {
-        dc->SetTransform(view_of(route_lon0_, route_lat0_));
+    if (route_) {   // the guided route
+        t->SetTransform(f.view_of(route_lon0_, route_lat0_) * place);
         brush->SetColor(g.colours.route_outline);
-        dc->DrawGeometry(route_, brush, 9.0f, stroke_);
+        t->DrawGeometry(route_, brush, 9.0f, stroke_);
         brush->SetColor(g.colours.route);
-        dc->DrawGeometry(route_, brush, 6.0f, stroke_);
+        t->DrawGeometry(route_, brush, 6.0f, stroke_);
     }
-    // the car: an arrow along its heading
-    dc->SetTransform(D2D1::Matrix3x2F::Rotation(static_cast<float>(heading) + rot) * D2D1::Matrix3x2F::Translation(ax, ay));
+    t->SetTransform(D2D1::Matrix3x2F::Identity());
+    release(brush);
+}
+
+void Renderer::draw_view(ID2D1DeviceContext* dc, const ViewState& v, RECT screen, int64_t& budget) {
+    Frame f;
+    const float x0 = static_cast<float>(v.left - screen.left), y0 = static_cast<float>(v.top - screen.top);
+    const float w = static_cast<float>(v.right - v.left), h = static_cast<float>(v.bottom - v.top);
+    const int step = std::max(0, std::min(kMapScaleCount - 1, v.scale));
+    f.mpp = kMapScales[step].denominator * kScreenHeightM / 480.0;   // metres per pixel
+    f.layer = kMapScales[step].layer;
+    f.denominator = kMapScales[step].denominator;
+    double heading;
+    {
+        std::lock_guard<std::mutex> lock(g.m);
+        f.clat = g.car_lat;
+        f.clon = g.car_lon;
+        heading = g.car_heading;
+    }
+    if (!v.follow && v.has_center) {
+        f.clat = v.center_lat;
+        f.clon = v.center_lon;
+    }
+    // the anchor (in the view): where the centre point is drawn (the car symbol in vehicle follow)
+    f.ax = v.follow && v.car_x >= 0 ? static_cast<float>(v.car_x) : w / 2;
+    f.ay = v.follow && v.car_y >= 0 ? static_cast<float>(v.car_y) : h / 2;
+    f.rot = v.north_up ? 0.0f : static_cast<float>(-heading);
+    f.kx = kMPerDeg * std::cos(f.clat * kPi / 180);
+
+    dc->PushAxisAlignedClip(D2D1::RectF(x0, y0, x0 + w, y0 + h), D2D1_ANTIALIAS_MODE_ALIASED);
+    ID2D1SolidColorBrush* brush = nullptr;
+    dc->CreateSolidColorBrush(g.colours.background, &brush);
+    dc->FillRectangle(D2D1::RectF(x0, y0, x0 + w, y0 + h), brush);
+
+    if (!v.perspective) {
+        const double reach = std::hypot(w, h) * f.mpp;   // the view's diagonal around the centre: any rotation
+        f.set_box(reach);
+        draw_map(dc, f, D2D1::Matrix3x2F::Translation(x0, y0), budget);
+    } else {
+        // 2.5D: the map plane tilted back by kTilt about the horizontal line through the
+        // anchor, seen by a perspective camera at distance D (vertical field of view
+        // kFovY); the plane through the anchor keeps the flat view's scale. The flat map
+        // is drawn into a bitmap covering what the camera sees, which is then drawn
+        // through the projection.
+        const double t = kTilt * kPi / 180, sn = std::sin(t), cs = std::cos(t);
+        const double D = (h / 2.0) / std::tan(kFovY / 2 * kPi / 180);
+        // the far edge: the top of the view, or far ahead if the horizon shows
+        double den = cs * D + (0 - h / 2.0) * sn;
+        double far_y = den > 1e-6 ? f.ay + D * (0 - f.ay) / den : f.ay - kFarViews * h;
+        far_y = std::max(far_y, static_cast<double>(f.ay) - kFarViews * h);
+        double k_far = D / (D - (far_y - f.ay) * sn);
+        double half_far = (w / 2.0) / k_far + std::fabs(f.ax - w / 2.0);
+        double bx0 = std::min(0.0, w / 2.0 - half_far), bx1 = std::max(static_cast<double>(w), w / 2.0 + half_far);
+        double by0 = far_y, by1 = h;
+        // bitmap pixels per flat pixel: big extents drawn coarser (the far part is small on screen)
+        double scale = std::min(1.0, std::min(4096.0 / (bx1 - bx0), 4096.0 / (by1 - by0)));
+        UINT32 bw = static_cast<UINT32>(std::ceil((bx1 - bx0) * scale)), bh = static_cast<UINT32>(std::ceil((by1 - by0) * scale));
+        if (!flat_ || flat_size_.width < bw || flat_size_.height < bh) {
+            release(flat_dc_);
+            release(flat_);
+            flat_size_ = D2D1::SizeU(std::max(bw, flat_size_.width), std::max(bh, flat_size_.height));
+            dc->CreateCompatibleRenderTarget(nullptr, &flat_size_, nullptr, D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE, &flat_);
+            if (flat_) flat_->QueryInterface(__uuidof(ID2D1DeviceContext), reinterpret_cast<void**>(&flat_dc_));
+        }
+        if (flat_dc_) {
+            const double reach = std::hypot(bx1 - bx0, by1 - by0) * f.mpp;
+            f.set_box(reach);
+            flat_dc_->BeginDraw();
+            flat_dc_->Clear(g.colours.background);
+            draw_map(flat_dc_, f,
+                     D2D1::Matrix3x2F::Translation(static_cast<float>(-bx0), static_cast<float>(-by0)) *
+                         D2D1::Matrix3x2F::Scale(static_cast<float>(scale), static_cast<float>(scale)),
+                     budget);
+            flat_dc_->EndDraw();
+            ID2D1Bitmap* bitmap = nullptr;
+            flat_->GetBitmap(&bitmap);
+            // flat (x, y) -> screen: a homography, as a 4x4 on row vectors (x, y, 0, 1)
+            const double fx = f.ax, fy = f.ay, q = sn / D;
+            D2D1_MATRIX_4X4_F m = D2D1::Matrix4x4F(
+                1.0f, 0.0f, 0.0f, 0.0f,
+                static_cast<float>(-(w / 2.0) * q), static_cast<float>(cs - (h / 2.0) * q), 0.0f, static_cast<float>(-q),
+                0.0f, 0.0f, 1.0f, 0.0f,
+                static_cast<float>((w / 2.0) * fy * q), static_cast<float>(fy * (1 - cs) + (h / 2.0) * fy * q), 0.0f,
+                static_cast<float>(1 + fy * q));
+            dc->SetTransform(D2D1::Matrix3x2F::Translation(x0, y0));
+            dc->DrawBitmap(bitmap, D2D1::RectF(static_cast<float>(bx0), static_cast<float>(by0), static_cast<float>(bx1), static_cast<float>(by1)),
+                           1.0f, D2D1_INTERPOLATION_MODE_LINEAR, D2D1::RectF(0, 0, static_cast<float>(bw), static_cast<float>(bh)), &m);
+            dc->SetTransform(D2D1::Matrix3x2F::Identity());
+            release(bitmap);
+        }
+    }
+
+    // the car: an arrow along its heading, at the anchor (flattened on the tilted plane)
+    const float squash = v.perspective ? static_cast<float>(std::cos(kTilt * kPi / 180) * 0.5 + 0.5) : 1.0f;
+    dc->SetTransform(D2D1::Matrix3x2F::Rotation(static_cast<float>(heading) + f.rot) * D2D1::Matrix3x2F::Scale(1.0f, squash) *
+                     D2D1::Matrix3x2F::Translation(x0 + f.ax, y0 + f.ay));
     ID2D1PathGeometry* arrow = nullptr;
     ID2D1GeometrySink* s = nullptr;
     factory_->CreatePathGeometry(&arrow);
@@ -441,8 +689,9 @@ void Renderer::draw_view(ID2D1DeviceContext* dc, const ViewState& v, RECT screen
 
 }  // namespace
 
-void MapLayer::start(RoadNet* net, const std::string& map_config) {
+void MapLayer::start(RoadNet* net, const FeaFile* fea, const std::string& map_config) {
     g.net = net;
+    g.fea = fea;
     if (!map_config.empty()) read_colours(map_config, g.colours);
     std::thread([] { Renderer().run(); }).detach();
 }

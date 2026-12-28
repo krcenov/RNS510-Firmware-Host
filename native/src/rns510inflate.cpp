@@ -51,3 +51,16 @@ int64_t rc_inflate_blocks(const uint8_t* comp, const uint32_t* offsets, int64_t 
 }
 
 }  // extern "C"
+
+int64_t rc_inflate(const uint8_t* in, int64_t n, uint8_t* out, int64_t cap) {
+    z_stream z{};
+    if (inflateInit(&z) != Z_OK) return -1;
+    z.next_in = const_cast<Bytef*>(in);
+    z.avail_in = static_cast<uInt>(n);
+    z.next_out = out;
+    z.avail_out = static_cast<uInt>(cap);
+    int r = inflate(&z, Z_FINISH);
+    int64_t got = static_cast<int64_t>(z.total_out);
+    inflateEnd(&z);
+    return r == Z_STREAM_END ? got : -1;
+}

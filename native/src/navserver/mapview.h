@@ -34,6 +34,7 @@ struct ViewState {
     int car_x = -1, car_y = -1;                         // car symbol in the view (SetCarSymbolPositionReq)
     int scale = 8;                                      // zoom step (index into kMapScales)
     bool north_up = true;
+    bool perspective = false;                           // 2.5D / 3D (drawn tilted)
     bool follow = true;                                 // vehicle follow; else user interaction
     double center_lat = 0, center_lon = 0;              // the centre without vehicle follow
     bool has_center = false;
@@ -41,8 +42,9 @@ struct ViewState {
 
 class MapLayer {
 public:
-    // Starts the layer's thread. map_config: the firmware's mapconfig_day.xml (colours), may be empty.
-    void start(RoadNet* net, const std::string& map_config);
+    // Starts the layer's thread. fea: the background map (may be null); map_config: the
+    // firmware's mapconfig_day.xml (colours), may be empty.
+    void start(RoadNet* net, const class FeaFile* fea, const std::string& map_config);
     void view(int32_t handle, const std::function<void(ViewState&)>& change);
     bool view_state(int32_t handle, ViewState& out);
     void car(double lat, double lon, double heading);

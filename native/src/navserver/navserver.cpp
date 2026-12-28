@@ -37,6 +37,7 @@
 #include "rns510core.h"
 #include "route.h"
 #include "mapview.h"
+#include "fea.h"
 
 using namespace nav;
 
@@ -83,6 +84,7 @@ Protocol g_proto;
 Disc g_disc;
 AddressData g_addr;
 RoadNet g_net;
+FeaFile g_fea;
 std::atomic<int32_t> g_next_handle{1000};   // handles of the objects this engine hands out
 int32_t next_handle() { return g_next_handle++; }
 
@@ -882,7 +884,10 @@ const std::map<std::string, Handler>& handlers() {
          }},
         {"SetViewCharacteristicsReq",
          [](const Request& r) {
-             g_map.view(r.handle, [&](ViewState& v) { v.north_up = r.fields.str_of("orientation") == "MAP_ORIENTATION_NORTH_UP"; });
+             g_map.view(r.handle, [&](ViewState& v) {
+                 v.north_up = r.fields.str_of("orientation") == "MAP_ORIENTATION_NORTH_UP";
+                 v.perspective = r.fields.str_of("perspective") != "MAP_PERSPECTIVE_2D";
+             });
              return Value();
          }},
         {"SetMapModeReq",
@@ -1299,7 +1304,9 @@ int main(int argc, char** argv) {
         g_car.lat = std::atof(pos[0].c_str());
         g_car.lon = std::atof(pos[1].c_str());
     }
-    g_map.start(&g_net, map_config);
+    bool fea = g_fea.open(g_disc);
+    logf("background map (eeuz.fea): %s, %d layers\n", fea ? "read" : "missing", static_cast<int>(g_fea.layers().size()));
+    g_map.start(&g_net, fea ? &g_fea : nullptr, map_config);
     g_map.car(g_car.lat, g_car.lon, g_car.heading);
     read_disc_info();
     const Country* here = g_addr.country_at(g_car.lon, g_car.lat);

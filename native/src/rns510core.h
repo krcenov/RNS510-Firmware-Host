@@ -76,6 +76,10 @@ RC_API int64_t rc_next_chars(const rc_blob* sorted, int64_t lo, int64_t hi, int6
 // u32 = eeu.rd record index, in aux) and a NUL-terminated Latin-1 name.
 RC_API rc_blob* rc_il_entries(const uint8_t* body, int64_t size);
 
+// One zlib stream into `out` (at most cap bytes): the bytes written, -1 if it fails or
+// does not fit.
+RC_API int64_t rc_inflate(const uint8_t* in, int64_t n, uint8_t* out, int64_t cap);
+
 // --- FLAT_COMPRESSED (zlib, rns510inflate.cpp) ---------------------------------
 // Blocks [first, last) of a flat file inflated on `threads` threads into
 // `out`, block k at (k - first) * block_size (each block block_size bytes,

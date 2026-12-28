@@ -25,12 +25,15 @@ Working now:
 - Route calculation and guidance: routes over the disc's road network, the next
   manoeuvre and the remaining distance, and a simulated drive along the route (a PC has
   no GPS).
+- The map: the engine's own layer under the HMI's colour key, with roads, the background
+  map (water, woods, built-up areas, railways, borders), the route and the car, flat or
+  in 2.5D, at the unit's 13 zoom steps.
+- The unit's front: the screen in a photo of the bezel, whose buttons and knobs work.
 
 Not yet:
 
-- The map itself: the HMI leaves the map area to the engine's graphics layer, which
-  this project doesn't draw yet (the area shows the colour key, magenta).
-- Points of interest, intersections, alternative routes, traffic messages.
+- Street names and points of interest on the map, intersections, alternative routes,
+  traffic messages.
 - A setup tool that builds the sandbox from `A_HDD.FRG`. It was set up by hand so far.
 
 ---
