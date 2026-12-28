@@ -1,0 +1,53 @@
+// The map: on the unit the navigation engine draws the map on a graphics layer under
+// the HMI, and the HMI paints its colour key (magenta) where the map shows through.
+// Here the engine's layer is a native window kept directly under the firmware's
+// screen window, and the screen window gets magenta as its transparent colour key.
+// Both let clicks through to the bezel frame below, which hands them to the screen.
+//
+// The views are the HMI's map views (CreateViewRsp handles): their desktop rectangle
+// (SetWindowReq), visibility, zoom step, orientation, mode and car symbol position.
+// Roads come from the disc's tiles; colours from the firmware's map configuration
+// (mapconfig_day.xml).
+#pragma once
+#include <cstdint>
+#include <functional>
+#include <string>
+#include <vector>
+
+#include "route.h"
+
+namespace nav {
+
+// The unit's zoom steps (DBAL.OUT map_scale_table_eurometric): scale 1:n, label, road layer.
+struct MapScale {
+    int64_t denominator;
+    const char* label;
+    int layer;
+};
+extern const MapScale kMapScales[];
+extern const int kMapScaleCount;
+
+struct ViewState {
+    bool visible = false;
+    int left = 0, top = 0, right = 800, bottom = 480;   // desktop pixels (SetWindowReq)
+    bool has_window = false;
+    int car_x = -1, car_y = -1;                         // car symbol in the view (SetCarSymbolPositionReq)
+    int scale = 8;                                      // zoom step (index into kMapScales)
+    bool north_up = true;
+    bool follow = true;                                 // vehicle follow; else user interaction
+    double center_lat = 0, center_lon = 0;              // the centre without vehicle follow
+    bool has_center = false;
+};
+
+class MapLayer {
+public:
+    // Starts the layer's thread. map_config: the firmware's mapconfig_day.xml (colours), may be empty.
+    void start(RoadNet* net, const std::string& map_config);
+    void view(int32_t handle, const std::function<void(ViewState&)>& change);
+    bool view_state(int32_t handle, ViewState& out);
+    void car(double lat, double lon, double heading);
+    void route(std::vector<Pt> points);   // the guided route; empty: none
+};
+extern MapLayer g_map;
+
+}  // namespace nav

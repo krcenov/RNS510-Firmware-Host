@@ -14,7 +14,7 @@
 // data from the map disc; any other request gets its response with zero /
 // empty / null fields (and new handles for object references).
 //
-// Usage: navserver <log file> <protocol table> <map disc folder or ISO> [lat lon]
+// Usage: navserver <log file> <protocol table> <map disc folder or ISO> [lat lon] [--map-config <mapconfig_day.xml>]
 #define NOMINMAX
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -36,6 +36,7 @@
 #include "proto.h"
 #include "rns510core.h"
 #include "route.h"
+#include "mapview.h"
 
 using namespace nav;
 
@@ -609,6 +610,7 @@ Value car_mm_position();
 // The guided route is ready: its first manoeuvre, and the car starts along it.
 void guidance_began(RouteP r) {
     if (!r->ok || r->route.maneuvers.empty()) return;
+    g_map.route(r->route.points);
     notify(g_guidance_model, kManeuverChanged, "ManeuverChangedNfy",
            O("ManeuverChangedNfy", {{"maneuverDescription", maneuver_value(r->route, static_cast<size_t>(next_maneuver_index(r->route, 0)))}}));
     notify(g_guidance_model, kManeuverProximityChanged, "ManeuverProximityChangedNfy",
@@ -638,6 +640,7 @@ void guidance_began(RouteP r) {
                 g_car.heading = static_cast<float>(heading);
                 g_car.speed = static_cast<float>(along >= R.length ? 0 : v * 3.6);
             }
+            g_map.car(g_car.lat, g_car.lon, g_car.heading);
             notify(-1, kMapMatchingPosition, "MapMatchingPositionChangedNfy", O("MapMatchingPositionChangedNfy", {{"position", car_mm_position()}}));
             notify(g_guidance_model, kManeuverProximityChanged, "ManeuverProximityChangedNfy",
                    O("ManeuverProximityChangedNfy", {{"maneuverProximity", proximity(r->route, along)}}));
@@ -660,6 +663,7 @@ void guidance_began(RouteP r) {
             }
             if (along >= r->route.length) {   // arrived
                 logf("guidance: arrived\n");
+                g_map.route({});
                 {
                     std::lock_guard<std::mutex> lock(g_guidance.m);
                     if (g_guidance.route == r) g_guidance.route.reset();
@@ -674,9 +678,6 @@ void guidance_began(RouteP r) {
 }
 
 // --- map views ------------------------------------------------------------------------------
-
-std::mutex g_views_mutex;
-std::map<int32_t, int64_t> g_view_scale;   // view handle -> its zoom level (the HMI's scale index)
 
 // --- handlers ---------------------------------------------------------------------------------
 
@@ -848,18 +849,106 @@ const std::map<std::string, Handler>& handlers() {
                                                    {"attributes", O("PlaceAttribute", {{"type", E(t)}, {"subtype", E(subtype_of(t))}})}}));
              return O("GetPossiblePlaceTypesRsp", {{"result", A(d)}});
          }},
-        // map views: the zoom level the HMI sets (knob, buttons) is the view's
+        // map views (the map manager, handle 2, creates them with SetWindowReq): what they show
+        {"SetWindowReq",
+         [](const Request& r) {
+             int32_t view = r.handle;
+             Value answer;
+             if (r.handle == 2) {   // the map manager: a new view over this rectangle
+                 view = next_handle();
+                 answer = O("CreateViewRsp", {{"result__H", I(view)}});
+             }
+             g_map.view(view, [&](ViewState& v) {
+                 v.left = static_cast<int>(r.fields.int_of("left"));
+                 v.top = static_cast<int>(r.fields.int_of("top"));
+                 v.right = static_cast<int>(r.fields.int_of("right"));
+                 v.bottom = static_cast<int>(r.fields.int_of("bottom"));
+                 v.has_window = true;
+             });
+             return answer;
+         }},
+        {"SetVisibleReq",
+         [](const Request& r) {
+             g_map.view(r.handle, [&](ViewState& v) { v.visible = r.fields.int_of("visible") != 0; });
+             return Value();
+         }},
+        {"SetCarSymbolPositionReq",
+         [](const Request& r) {
+             g_map.view(r.handle, [&](ViewState& v) {
+                 v.car_x = static_cast<int>(r.fields.int_of("posX"));
+                 v.car_y = static_cast<int>(r.fields.int_of("posY"));
+             });
+             return Value();
+         }},
+        {"SetViewCharacteristicsReq",
+         [](const Request& r) {
+             g_map.view(r.handle, [&](ViewState& v) { v.north_up = r.fields.str_of("orientation") == "MAP_ORIENTATION_NORTH_UP"; });
+             return Value();
+         }},
+        {"SetMapModeReq",
+         [](const Request& r) {
+             bool follow = r.fields.str_of("mapMode") == "MAP_MODE_VEHICLE_FOLLOW";
+             g_map.view(r.handle, [&](ViewState& v) {
+                 if (!follow && !v.has_center) {   // user interaction starts where the car is
+                     v.center_lat = g_car.lat;
+                     v.center_lon = g_car.lon;
+                     v.has_center = true;
+                 }
+                 v.follow = follow;
+             });
+             return Value();
+         }},
+        {"CenterOnCurrentCarPositionReq",
+         [](const Request& r) {
+             g_map.view(r.handle, [&](ViewState& v) {
+                 v.center_lat = g_car.lat;
+                 v.center_lon = g_car.lon;
+                 v.has_center = true;
+             });
+             return Value();
+         }},
+        {"CenterOnReq",
+         [](const Request& r) {
+             const Value* c = r.fields.get("position");
+             if (c && !c->null())
+                 g_map.view(r.handle, [&](ViewState& v) {
+                     v.center_lat = c->get("latitude")->d;
+                     v.center_lon = c->get("longitude")->d;
+                     v.has_center = true;
+                 });
+             return Value();
+         }},
+        {"GetCenterPositionReq",
+         [](const Request& r) {
+             ViewState v;
+             double lat = g_car.lat, lon = g_car.lon;
+             if (g_map.view_state(r.handle, v) && !v.follow && v.has_center) {
+                 lat = v.center_lat;
+                 lon = v.center_lon;
+             }
+             return O("GetScreenPositionRsp", {{"position", coordinate(lat, lon)}});
+         }},
+        // the zoom steps: the unit's scale table, most detailed first
+        {"GetPossibleScalesReq",
+         [](const Request&) {
+             std::vector<Value> d;
+             for (int k = 0; k < kMapScaleCount; ++k)
+                 d.push_back(O("MapScaleDescription", {{"scaleMetric", I(kMapScales[k].denominator / 100)},
+                                                       {"scaleLabel", S(kMapScales[k].label)},
+                                                       {"scaleFactor", R(static_cast<double>(kMapScales[k].denominator))},
+                                                       {"zoomStep", B(true)}}));
+             return O("GetPossibleScalesRsp", {{"scales", O("MapScaleInfo", {{"scaleUnit", E("MAP_SCALE_UNIT_METRIC")}, {"scaleDescription", A(d)}})}});
+         }},
         {"SetScaleReq",
          [](const Request& r) {
-             std::lock_guard<std::mutex> lock(g_views_mutex);
-             int64_t scale = g_view_scale[r.handle] = r.fields.int_of("scale");
+             int64_t scale = std::max<int64_t>(0, std::min<int64_t>(kMapScaleCount - 1, r.fields.int_of("scale")));
+             g_map.view(r.handle, [&](ViewState& v) { v.scale = static_cast<int>(scale); });
              return O("IntResultRsp", {{"result", I(scale)}});
          }},
         {"GetScaleReq",
          [](const Request& r) {
-             std::lock_guard<std::mutex> lock(g_views_mutex);
-             auto it = g_view_scale.find(r.handle);
-             return O("IntResultRsp", {{"result", I(it == g_view_scale.end() ? 8 : it->second)}});
+             ViewState v;
+             return O("IntResultRsp", {{"result", I(g_map.view_state(r.handle, v) ? v.scale : 8)}});
          }},
         // the location manager: locations from the speller are already complete
         {"NormalizeLocationReq",
@@ -982,6 +1071,7 @@ const std::map<std::string, Handler>& handlers() {
                  std::lock_guard<std::mutex> lock(g_guidance.m);
                  g_guidance.route.reset();
              }
+             g_map.route({});
              std::thread([] {
                  notify(g_guidance_model, kGuidanceActiveChanged, "GuidanceActiveChangedNfy",
                         O("GuidanceActiveChangedNfy", {{"guidanceActive", B(false)}}));
@@ -1185,7 +1275,7 @@ int route_check(int argc, char** argv) {
 int main(int argc, char** argv) {
     if (argc > 1 && std::string(argv[1]) == "--route") return route_check(argc, argv);
     if (argc < 4) {
-        fprintf(stderr, "usage: navserver <log file> <protocol table> <map disc folder or ISO> [lat lon]\n");
+        fprintf(stderr, "usage: navserver <log file> <protocol table> <map disc folder or ISO> [lat lon] [--map-config <file>]\n");
         return 2;
     }
     FILE* f = fopen(argv[1], "a");
@@ -1199,10 +1289,18 @@ int main(int argc, char** argv) {
         logf("map disc: %s\n", error.c_str());
         return 1;
     }
-    if (argc >= 6) {
-        g_car.lat = std::atof(argv[4]);
-        g_car.lon = std::atof(argv[5]);
+    std::string map_config;
+    std::vector<std::string> pos;
+    for (int k = 4; k < argc; ++k) {
+        if (std::string(argv[k]) == "--map-config" && k + 1 < argc) map_config = argv[++k];
+        else pos.push_back(argv[k]);
     }
+    if (pos.size() >= 2) {
+        g_car.lat = std::atof(pos[0].c_str());
+        g_car.lon = std::atof(pos[1].c_str());
+    }
+    g_map.start(&g_net, map_config);
+    g_map.car(g_car.lat, g_car.lon, g_car.heading);
     read_disc_info();
     const Country* here = g_addr.country_at(g_car.lon, g_car.lat);
     logf("map disc %s: %s, %s, version %s (%s); %d countries; the car at %.5f, %.5f in %s\n", argv[3], g_info.area.c_str(),

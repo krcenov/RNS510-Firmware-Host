@@ -96,6 +96,10 @@ public:
     bool route(Pt from, Pt to, const Options& opts, Route& out, std::string& why);
 
     double speed_kmh(const Tile& t, int64_t i, bool forward) const;
+    // For drawing (any thread): the tiles of a layer meeting a box (degrees), and one tile,
+    // from a cache of its own.
+    std::vector<int64_t> tiles_in_box(int layer, double x0, double x1, double y0, double y1) const;
+    TileP draw_tile(int layer, int64_t id);
 
 private:
     struct Layer {
@@ -115,7 +119,7 @@ private:
 
     bool open_layer(int k, const std::string& disc_path, std::string& error);
     TileP tile(int layer, int64_t id);
-    std::vector<int64_t> tiles_in_box(int layer, double x0, double x1, double y0, double y1) const;
+    TileP decode(int layer, int64_t id);
     bool usable(const Tile& t, int64_t i, const Options& o) const;
     double cost(double length, double speed, int mode) const;
     Snap nearest(Pt p, const Options& o, double max_m);
@@ -134,6 +138,9 @@ private:
     std::mutex mutex_;   // one search at a time
     std::map<std::pair<int, int64_t>, std::list<TileP>::iterator> cache_;
     std::list<TileP> lru_;
+    std::mutex draw_mutex_;
+    std::map<std::pair<int, int64_t>, std::list<TileP>::iterator> draw_cache_;
+    std::list<TileP> draw_lru_;
 };
 
 double dist_m(Pt a, Pt b);

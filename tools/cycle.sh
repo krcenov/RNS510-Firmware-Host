@@ -18,7 +18,7 @@ python "$H/native/build.py" 2>&1 | grep -i " error\|error C"
 python "$H/native/tools/navproto_gen.py" "$H/firmware_re/decompiled" navproto.txt >/dev/null
 rm -f navserver.log
 "$H/native/bin/navserver.exe" "$(cygpath -w $S/navserver.log)" "$(cygpath -w $S/navproto.txt)" \
-  "$(cygpath -w "$RNS510_DISC")" </dev/null >/dev/null 2>&1 &
+  "$(cygpath -w "$RNS510_DISC")" --map-config "$(cygpath -w $S/tffs0/data/map/mapconfig_day.xml)" </dev/null >/dev/null 2>&1 &
 for i in $(seq 1 30); do grep -q "listening on 127.0.0.1:4710" navserver.log 2>/dev/null && break; sleep 1; done
 tasklist //FI "IMAGENAME eq navserver.exe" //FO CSV //NH | head -1 | cut -d'"' -f4 > navserver.pid
 before=$(jps -l | grep vdo.rio.impl.fwk.Main | cut -d' ' -f1)

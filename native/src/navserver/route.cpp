@@ -228,6 +228,35 @@ TileP RoadNet::tile(int layer, int64_t id) {
         lru_.splice(lru_.begin(), lru_, c->second);
         return *c->second;
     }
+    TileP t = decode(layer, id);
+    lru_.push_front(t);
+    cache_[{layer, id}] = lru_.begin();
+    if (lru_.size() > kMaxTiles) {
+        cache_.erase({lru_.back()->layer, lru_.back()->id});
+        lru_.pop_back();
+    }
+    return t;
+}
+
+TileP RoadNet::draw_tile(int layer, int64_t id) {
+    std::lock_guard<std::mutex> lock(draw_mutex_);
+    auto c = draw_cache_.find({layer, id});
+    if (c != draw_cache_.end()) {
+        draw_lru_.splice(draw_lru_.begin(), draw_lru_, c->second);
+        return *c->second;
+    }
+    TileP t = decode(layer, id);
+    draw_lru_.push_front(t);
+    draw_cache_[{layer, id}] = draw_lru_.begin();
+    if (draw_lru_.size() > kMaxTiles) {
+        draw_cache_.erase({draw_lru_.back()->layer, draw_lru_.back()->id});
+        draw_lru_.pop_back();
+    }
+    return t;
+}
+
+// One tile read from the disc and decoded: the route graph and the drawing geometry.
+TileP RoadNet::decode(int layer, int64_t id) {
     TileP t = std::make_shared<Tile>();
     t->layer = layer;
     t->id = id;
@@ -281,12 +310,6 @@ TileP RoadNet::tile(int layer, int64_t id) {
         }
         if (dt) rc_dtile_free(dt);
         rc_rtiles_free_parcel(raw);
-    }
-    lru_.push_front(t);
-    cache_[{layer, id}] = lru_.begin();
-    if (lru_.size() > kMaxTiles) {
-        cache_.erase({lru_.back()->layer, lru_.back()->id});
-        lru_.pop_back();
     }
     return t;
 }

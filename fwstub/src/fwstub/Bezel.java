@@ -108,6 +108,7 @@ final class Bezel {
         };
         Bezel.front = front;
         Input input = new Input(front);
+        input.screen = screen;
         front.addMouseListener(input);
         front.addMouseMotionListener(input);
         front.addMouseWheelListener(input);
@@ -163,8 +164,40 @@ final class Bezel {
             return null;
         }
 
+        /** The screen window, for clicks in the glass: the map layer and the colour-keyed
+         *  screen let them through to here, and they go on to the screen as touches. */
+        Window screen;
+        boolean touching;
+
+        boolean toScreen(MouseEvent e) {
+            if (screen == null || !screen.isShowing()) return false;
+            Point s = screen.getLocationOnScreen(), o = front.getLocationOnScreen();
+            int x = e.getX() + o.x - s.x, y = e.getY() + o.y - s.y;
+            boolean inside = x >= 0 && y >= 0 && x < SCREEN_W && y < SCREEN_H;
+            if (!inside && !(touching && e.getID() != MouseEvent.MOUSE_PRESSED)) return false;
+            Component at = screen.findComponentAt(Math.max(0, Math.min(SCREEN_W - 1, x)), Math.max(0, Math.min(SCREEN_H - 1, y)));
+            Component target = at;
+            while (target != null && target.isLightweight()) target = target.getParent();
+            if (target == null) target = screen;
+            int tx = x, ty = y;
+            for (Component c = target; c != null && c != screen; c = c.getParent()) {
+                tx -= c.getX();
+                ty -= c.getY();
+            }
+            @SuppressWarnings("deprecation") int down = InputEvent.BUTTON1_MASK;
+            Toolkit.getDefaultToolkit().getSystemEventQueue().postEvent(new MouseEvent(target, e.getID(), e.getWhen(),
+                    e.getID() == MouseEvent.MOUSE_MOVED ? 0 : down, tx, ty, e.getClickCount(), false, MouseEvent.BUTTON1));
+            if (e.getID() == MouseEvent.MOUSE_PRESSED) touching = true;
+            if (e.getID() == MouseEvent.MOUSE_RELEASED) touching = false;
+            return true;
+        }
+
+        @Override public void mouseDragged(MouseEvent e) { if (touching) toScreen(e); }
+        @Override public void mouseClicked(MouseEvent e) { if (touching || screen != null) toScreen(e); }
+
         @Override public void mousePressed(MouseEvent e) {
             if (e.getButton() != MouseEvent.BUTTON1) return;
+            if (toScreen(e)) return;
             Point p = photo(e);
             if (LEFT_KNOB.contains(p)) { Host.rotary(false, "Volume_Enter", 1); return; }
             if (RIGHT_KNOB.contains(p)) { Host.rotary(true, "DDS_Enter", 1); return; }
@@ -183,6 +216,7 @@ final class Bezel {
         }
 
         @Override public void mouseReleased(MouseEvent e) {
+            if (touching) { toScreen(e); return; }
             if (held == null) return;
             timer.stop();
             Host.hardKey("HK_" + held + (longSent ? "_LongReleased" : "_Released"));
