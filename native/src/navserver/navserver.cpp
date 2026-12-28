@@ -30,6 +30,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -1135,6 +1136,27 @@ const std::map<std::string, Handler>& handlers() {
                         O("ConfigurationChangedNfy", {{"type", E("MAP_CONFIGURATION_EVENT_SCALE_CHANGED")}}));
              }).detach();
              return Value();
+         }},
+        // what is under a tap on the map: per POI partition the nearest icon drawn there; the
+        // HMI then searches that partition around the point itself (GetPoisAroundPoint)
+        {"PickItemsReq",
+         [](const Request& r) {
+             std::vector<Value> found;
+             const Value* at = r.fields.get("coordinate");
+             if ((r.fields.int_of("itemMask") & 4) && at && !at->null()) {   // MAP_PICKABLE_ITEM_POI
+                 std::set<int64_t> seen;
+                 for (const MapLayer::Picked& p : g_map.pick(r.handle, static_cast<int>(at->int_of("coordX")),
+                                                            static_cast<int>(at->int_of("coordY")),
+                                                            static_cast<int>(r.fields.int_of("radius", 20)))) {
+                     if (!seen.insert(p.partition).second) continue;
+                     found.push_back(O("Location", {{"locationType", E("LOCATION_COORDINATE_POI")},
+                                                    {"coordinate", coordinate(p.lat, p.lon)},
+                                                    {"objectDescriptor", O("ObjectDescriptor", {{"Id", I(p.partition)},
+                                                                                                {"Label", S("")},
+                                                                                                {"DBName", S("POI")}})}}));
+                 }
+             }
+             return O("PickItemsRsp", {{"objectLocations", A(found)}});
          }},
         {"GetPossibleScalesReq",
          [](const Request&) {

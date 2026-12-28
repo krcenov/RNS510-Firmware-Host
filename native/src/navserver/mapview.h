@@ -30,6 +30,7 @@ extern const MapScale kMapScales[];
 extern const int kMapScaleCount;
 
 struct ViewState {
+    int32_t handle = 0;                                 // the view's engine handle
     bool visible = false;
     int left = 0, top = 0, right = 800, bottom = 480;   // desktop pixels (SetWindowReq)
     bool has_window = false;
@@ -57,6 +58,10 @@ public:
     bool view_state(int32_t handle, ViewState& out);
     void car(double lat, double lon, double heading);
     void route(std::vector<Pt> points);   // the guided route; empty: none
+    // What is under a tap on a view (PickItemsReq): the POI icons drawn within radius
+    // pixels of (x, y) in the view, nearest first.
+    struct Picked { int64_t partition; double lat, lon; };
+    std::vector<Picked> pick(int32_t handle, int x, int y, int radius);
 };
 extern MapLayer g_map;
 

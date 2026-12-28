@@ -265,6 +265,9 @@ struct State {
     std::vector<std::string> iso3;  // eeu.ctr index -> ISO 3166 alpha-3
     const PoiData* poi = nullptr;
     std::vector<int64_t> poi_partitions;   // shown on the map (ShowPOIReq), sorted
+    // the POI icons each view showed last (view pixels), for taps on the map
+    struct DrawnPoi { D2D1_RECT_F r; int64_t partition; double lat, lon; };
+    std::map<int32_t, std::vector<DrawnPoi>> drawn_pois;
     std::function<void(const std::string&)> log;
 };
 State g;
@@ -274,6 +277,7 @@ struct Frame {
     double mpp = 1, clat = 0, clon = 0, kx = 1;
     int64_t denominator = 0;
     float ax = 0, ay = 0, rot = 0;
+    int32_t handle = 0;   // the view's
     int layer = 0;
     double lon0 = 0, lon1 = 0, lat0 = 0, lat1 = 0;   // the tiles' box
     // metres from (lon, lat) of a geometry's origin -> flat view pixels
@@ -803,6 +807,15 @@ void Renderer::draw_pois(ID2D1DeviceContext* dc, const Frame& f, float x0, float
         std::lock_guard<std::mutex> lock(g.m);
         parts = g.poi_partitions;
     }
+    std::vector<State::DrawnPoi> shown;
+    struct Publish {   // what this view shows, for taps (also when nothing)
+        int32_t handle;
+        std::vector<State::DrawnPoi>& list;
+        ~Publish() {
+            std::lock_guard<std::mutex> lock(g.m);
+            g.drawn_pois[handle] = std::move(list);
+        }
+    } publish{f.handle, shown};
     if (!g.poi || !g.poi->ready() || parts.empty()) return;
     const double span_m = f.h * f.mpp;
     std::vector<int64_t> ids = g.poi->in_box(f.lon0, f.lon1, f.lat0, f.lat1, span_m, parts);
@@ -837,6 +850,8 @@ void Renderer::draw_pois(ID2D1DeviceContext* dc, const Frame& f, float x0, float
             clash = clash || !(r.right + kGap < q.left || q.right + kGap < r.left || r.bottom + kGap < q.top || q.bottom + kGap < r.top);
         if (clash) continue;
         placed.push_back(r);
+        shown.push_back({D2D1::RectF(r.left - x0, r.top - y0, r.right - x0, r.bottom - y0), g.poi->partition()[s],
+                         g.poi->lat()[s], g.poi->lon()[s]});
         dc->DrawBitmap(bmp, r);
         ++drawn;
     }
@@ -1051,6 +1066,7 @@ void Renderer::draw_view(ID2D1DeviceContext* dc, const ViewState& v, RECT screen
     f.kx = kMPerDeg * std::cos(f.clat * kPi / 180);
     f.w = w;
     f.h = h;
+    f.handle = v.handle;
 
     dc->PushAxisAlignedClip(D2D1::RectF(x0, y0, x0 + w, y0 + h), D2D1_ANTIALIAS_MODE_ALIASED);
     ID2D1SolidColorBrush* brush = nullptr;
@@ -1195,7 +1211,9 @@ void MapLayer::countries(std::vector<std::string> iso3_by_index) {
 
 void MapLayer::view(int32_t handle, const std::function<void(ViewState&)>& change) {
     std::lock_guard<std::mutex> lock(g.m);
-    change(g.views[handle]);
+    ViewState& v = g.views[handle];
+    v.handle = handle;
+    change(v);
     g.dirty = true;
 }
 
@@ -1205,6 +1223,25 @@ bool MapLayer::view_state(int32_t handle, ViewState& out) {
     if (it == g.views.end()) return false;
     out = it->second;
     return true;
+}
+
+std::vector<MapLayer::Picked> MapLayer::pick(int32_t handle, int x, int y, int radius) {
+    std::vector<std::pair<float, Picked>> hits;
+    {
+        std::lock_guard<std::mutex> lock(g.m);
+        auto it = g.drawn_pois.find(handle);
+        if (it == g.drawn_pois.end()) return {};
+        for (const State::DrawnPoi& p : it->second) {
+            // distance from the tap to the icon (0 inside it)
+            float dx = std::max({p.r.left - x, 0.0f, x - p.r.right}), dy = std::max({p.r.top - y, 0.0f, y - p.r.bottom});
+            float d = std::sqrt(dx * dx + dy * dy);
+            if (d <= radius) hits.push_back({d, Picked{p.partition, p.lat, p.lon}});
+        }
+    }
+    std::sort(hits.begin(), hits.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    std::vector<Picked> out;
+    for (auto& h : hits) out.push_back(h.second);
+    return out;
 }
 
 void MapLayer::car(double lat, double lon, double heading) {
