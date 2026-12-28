@@ -121,8 +121,15 @@ final class Playback {
         }
     }
 
-    /** A reply of mediaserver as the player's event. */
+    /** A reply of mediaserver as the player's event (or the DVD player's MOST message). */
     static void reply(String[] r) {
+        if (r.length >= 3 && r[0].equals("most")) {
+            String hex = r.length > 3 ? r[3] : "";
+            byte[] d = new byte[hex.length() / 2];
+            for (int i = 0; i < d.length; i++) d[i] = (byte) Integer.parseInt(hex.substring(2 * i, 2 * i + 2), 16);
+            Most.dvdReply(Integer.parseInt(r[1]), Integer.parseInt(r[2]), d);
+            return;
+        }
         if (r.length < 2) return;
         P p = PLAYERS.get(Integer.parseInt(r[1]));
         if (p == null) return;
@@ -158,6 +165,7 @@ final class Playback {
         if (v == volume) return;
         volume = v;
         for (Integer id : PLAYERS.keySet()) send("volume " + id + " " + v);
+        if (Media.dvd != null) send("dvdvolume " + v);
     }
 
     // ---- FilePlayer
@@ -208,9 +216,50 @@ final class Playback {
         return 0;
     }
 
+    /**
+     * The video layer, vdo.mm.p2.video.VideoInRendererToUGL: on the unit it puts the video
+     * input (DVD, TV, AUX, the rear-view camera; selectVideoSource) on the display under the
+     * graphics, in the aperture (videoInStart(clip, aperture): x, y, width, height), until
+     * videoInStop. Here mediaserver shows its video window there, under the screen window.
+     */
+    static int videoIn(String what, Object[] a) {
+        switch (what) {
+            case "start": {
+                int[] ap = (int[]) a[3];
+                if (ap != null && ap.length >= 4) send("video show " + ap[0] + " " + ap[1] + " " + ap[2] + " " + ap[3]);
+                break;
+            }
+            case "aspect": {   // adjustDisplayAspectRatio(norm, clip, aperture): the running video's new aperture
+                int[] ap = (int[]) a[4];
+                if (ap != null && ap.length >= 4) send("video show " + ap[0] + " " + ap[1] + " " + ap[2] + " " + ap[3]);
+                break;
+            }
+            case "bounds":   // setApertureBounds(x, y, width, height): the video moved
+                send("video show " + a[2] + " " + a[3] + " " + a[4] + " " + a[5]);
+                break;
+            case "stop": send("video hide"); break;
+            case "source": Agent.note("host: video source", String.valueOf(a[2])); break;
+            default: break;
+        }
+        return 0;
+    }
+
     /** The bridge's natives of FilePlayer and JNIDispatcher (null: not one of them). */
     static Object apply(String key, Object[] a) {
         switch (key) {
+            case "vdo.mm.p2.video.VideoInRendererToUGL.videoInStart([I[I)I": return videoIn("start", a);
+            case "vdo.mm.p2.video.VideoInRendererToUGL.videoInStop()I": return videoIn("stop", a);
+            case "vdo.mm.p2.video.VideoInRendererToUGL.setApertureBounds(IIII)I": return videoIn("bounds", a);
+            case "vdo.mm.p2.video.VideoInRendererToUGL.adjustDisplayAspectRatio(S[I[I)I": return videoIn("aspect", a);
+            case "vdo.mm.p2.video.VideoInRendererToUGL.selectVideoSource(B)I": return videoIn("source", a);
+            case "vdo.mm.p2.video.VideoInRendererToUGL.isSignalPresent(Z)Z": return true;
+            // the display's layers (vdo.awt.layer.Layer): 0 the graphics, 1 video, 2 the map; a
+            // layer's native id is its key + 1; the video layer's visibility -> mediaserver
+            case "vdo.awt.layer.Layer.getMaxNumberLayers()I": return 3;
+            case "vdo.awt.layer.Layer.getNativeLayerId(I)I": return (Integer) a[2] + 1;
+            case "vdo.awt.layer.Layer.setVisible(IZ)V":
+                if ((Integer) a[2] == 2) send("video layer " + ((Boolean) a[3] ? 1 : 0));
+                return null;
             case "vdo.mm.svc.dispatcher.JNIDispatcher.create(I)I": return 1;
             case "vdo.mm.svc.dispatcher.JNIDispatcher.destroy(I)I": return 0;
             case "vdo.mm.svc.dispatcher.JNIDispatcher.terminate(I)I": terminate(); return 0;

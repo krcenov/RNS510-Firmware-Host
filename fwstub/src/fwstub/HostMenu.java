@@ -98,7 +98,7 @@ final class HostMenu {
         String sd = SETTINGS.getProperty("sd");
         if (sd != null && new java.io.File(sd).isDirectory()) Media.insertSd(sd);
         String disc = SETTINGS.getProperty("disc");
-        Media.insertDisc(disc != null && new java.io.File(disc).isDirectory() ? disc : null);
+        Media.insertDisc(disc != null && new java.io.File(disc).exists() ? disc : null);
     }
 
     /** The HMI's language: the registry value, which LabelManager reads at run-up; then its
@@ -309,9 +309,9 @@ final class HostMenu {
         });
         media.add(sdEject);
         media.addSeparator();
-        java.awt.MenuItem discInsert = new java.awt.MenuItem("Insert disc (folder)...");
+        java.awt.MenuItem discInsert = new java.awt.MenuItem("Insert disc (folder or drive)...");
         discInsert.addActionListener(e -> {
-            String folder = chooseFolder("Folder to use as the disc", SETTINGS.getProperty("disc"));
+            String folder = chooseFolder("Folder or drive (e.g. D:\\, a real disc) to use as the disc", SETTINGS.getProperty("disc"));
             if (folder == null) return;
             Agent.note("host: menu", "disc " + folder);
             SETTINGS.setProperty("disc", folder);
@@ -319,6 +319,19 @@ final class HostMenu {
             APPLY.execute(() -> Media.insertDisc(folder));
         });
         media.add(discInsert);
+        java.awt.MenuItem isoInsert = new java.awt.MenuItem("Insert disc (ISO image)...");
+        isoInsert.addActionListener(e -> {
+            javax.swing.JFileChooser chooser = new javax.swing.JFileChooser(SETTINGS.getProperty("disc"));
+            chooser.setDialogTitle("DVD image to use as the disc");
+            chooser.setFileFilter(new javax.swing.filechooser.FileNameExtensionFilter("Disc images (*.iso)", "iso"));
+            if (chooser.showOpenDialog(null) != javax.swing.JFileChooser.APPROVE_OPTION) return;
+            String iso = chooser.getSelectedFile().getAbsolutePath();
+            Agent.note("host: menu", "disc " + iso);
+            SETTINGS.setProperty("disc", iso);
+            save();
+            APPLY.execute(() -> Media.insertDisc(iso));
+        });
+        media.add(isoInsert);
         java.awt.MenuItem discEject = new java.awt.MenuItem("Eject disc");
         discEject.addActionListener(e -> {
             Agent.note("host: menu", "disc ejected");

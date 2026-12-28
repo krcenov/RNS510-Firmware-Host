@@ -31,6 +31,9 @@ final class Most {
     /** ... and its audio router (RadioRouter, the same function block, instance 1): it puts a
      *  source on an amplifier channel (SourceSelect); a source plays once its route is set. */
     static final int ROUTER = 1;
+    /** The DVD video player (DVDVideoPlayer, 0x34, instance 0x10): the unit's DVD drive's
+     *  player; its messages go to mediaserver, which plays the disc. */
+    static final int DVD_PLAYER = 0x34, DVD_INST = 0x10;
 
     static Class<?> wrapper() throws Exception {
         return Class.forName("vdo.most.impl.net.NetWrapper", true, Host.firmware);
@@ -77,9 +80,18 @@ final class Most {
      * 2 muted, 0 unmuted); a source starts playing only after its fade-out is confirmed. The
      * router confirms a SourceSelect (0x200: the channel, the source) with its status, the
      * same data. The main channel's ChangeVolume (0x202, a word: 1/100 dB, -8000 = mute) is
-     * the volume of the PC's sound output (fwstub.Playback). Everything else gets no answer.
+     * the volume of the PC's sound output (fwstub.Playback). The DVD player's messages go to
+     * mediaserver, which plays the disc and answers as the player. Everything else gets no
+     * answer.
      */
     static boolean send(int dev, int fblock, int inst, int fkt, int op, byte[] data) {
+        if (fblock == DVD_PLAYER && inst == DVD_INST) {   // the DVD player: played by mediaserver
+            dvdDevice = dev;
+            StringBuilder h = new StringBuilder();
+            for (int i = 0; data != null && i < data.length; i++) h.append(String.format("%02x", data[i]));
+            Playback.send("most " + fkt + " " + op + " " + h);
+            return true;
+        }
         if (fblock == RADIO_AMPLIFIER && inst == MAIN_SINK && fkt == CHANGE_VOLUME && data != null && data.length >= 2)
             Playback.volume((short) (((data[0] & 0xFF) << 8) | (data[1] & 0xFF)));
         if (fblock == RADIO_AMPLIFIER && inst == ROUTER && fkt == SOURCE_SELECT && op == 0 && data != null) {
@@ -90,6 +102,14 @@ final class Most {
             REPLIES.execute(() -> reply(dev, fblock, inst, FADE_INFO, OP_STATUS, new byte[]{state}));
         }
         return true;
+    }
+
+    /** The device id the DVD player's messages were sent with (its replies carry it). */
+    static volatile int dvdDevice;
+
+    /** A reply of the DVD player (from mediaserver: function, op type, data). */
+    static void dvdReply(int fkt, int op, byte[] data) {
+        REPLIES.execute(() -> reply(dvdDevice, DVD_PLAYER, DVD_INST, fkt, (byte) op, data));
     }
 
     /** A device's message to the unit, as the native stack delivers it (receiveMsgFromNative). */
@@ -117,7 +137,9 @@ final class Most {
             status.setAccessible(true);
             List<String> up = new ArrayList<>();
             for (int[] fb : shadows) {
-                if (fb[0] != RADIO_AMPLIFIER || (fb[1] < FIRST_SINK && fb[1] != ROUTER)) continue;
+                boolean amp = fb[0] == RADIO_AMPLIFIER && (fb[1] >= FIRST_SINK || fb[1] == ROUTER);
+                boolean dvd = fb[0] == DVD_PLAYER && fb[1] == DVD_INST;
+                if (!amp && !dvd) continue;
                 status.invoke(null, (byte) fb[0], (byte) fb[1], true, (short) 1);
                 up.add(Integer.toHexString(fb[0]) + "." + Integer.toHexString(fb[1]));
             }

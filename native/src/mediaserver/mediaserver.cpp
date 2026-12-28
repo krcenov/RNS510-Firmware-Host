@@ -25,6 +25,8 @@
 #include <mfapi.h>
 #include <mfplay.h>
 
+#include "dvd.h"
+
 #include <atomic>
 #include <cstdarg>
 #include <cstdio>
@@ -261,6 +263,10 @@ DWORD g_player_thread = 0;
 const UINT WM_COMMANDS = WM_APP + 1, WM_CLOSE_ALL = WM_APP + 2;
 
 void command(const std::string& line) {
+    if (dvd::command(line)) {   // the DVD player and the video layer
+        logf("<- %s\n", line.c_str());
+        return;
+    }
     std::istringstream in(line);
     std::string verb;
     int id = 0;
@@ -324,12 +330,14 @@ void player_thread() {
             close_all();
         } else if (m.hwnd == nullptr && m.message == WM_TIMER) {
             for (auto& kv : g_players) kv.second->tick();
+            dvd::tick();
         } else {
             TranslateMessage(&m);
             DispatchMessageW(&m);
         }
     }
     close_all();
+    dvd::shutdown();
     MFShutdown();
     CoUninitialize();
 }
@@ -378,6 +386,7 @@ int main(int argc, char** argv) {
     FILE* f = fopen(argv[1], "a");
     if (f) g_log = f;
     int port = atoi(argv[2]);
+    dvd::init(send_event, [](const char* s) { logf("%s", s); });
     std::thread players(player_thread);
     g_player_thread = GetThreadId(players.native_handle());
     WSADATA wsa;

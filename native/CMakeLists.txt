@@ -49,10 +49,11 @@ if(WIN32)
   target_link_libraries(navserver PRIVATE ws2_32 d2d1 dwrite windowscodecs ole32)
 endif()
 
-# the unit's file players (MP3/WMA from the SD card, the disc, the hard disk) on Media Foundation
+# the unit's file players (MP3/WMA from the SD card, the disc, the hard disk) on Media Foundation;
+# its DVD player on the user's libVLC, loaded at run time
 if(WIN32)
-  add_executable(mediaserver src/mediaserver/mediaserver.cpp)
-  target_link_libraries(mediaserver PRIVATE ws2_32 mfplat mfplay mfuuid ole32)
+  add_executable(mediaserver src/mediaserver/mediaserver.cpp src/mediaserver/dvd.cpp)
+  target_link_libraries(mediaserver PRIVATE ws2_32 mfplat mfplay mfuuid ole32 user32 gdi32 advapi32)
   if(MSVC)
     target_compile_options(mediaserver PRIVATE /O2 /utf-8 /W3 /EHsc)
   endif()

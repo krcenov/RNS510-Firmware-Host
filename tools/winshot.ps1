@@ -66,6 +66,20 @@ foreach ($h in [W]::Of([uint32]$ProcId)) {
         [void][W]::PrintWindow($layer, $mdc, 2); $mg.ReleaseHdc($mdc); $mg.Dispose()
         [W]::Compose($bmp, $map); $map.Dispose()
       }
+      # mediaserver's video layer (DVD, TV, AUX, camera), when shown: in the colour key over its rectangle
+      $video = [W]::FindWindow("RNS510VideoLayer", [NullString]::Value)
+      if ($video -ne [IntPtr]::Zero -and [W]::IsWindowVisible($video)) {
+        $g = [System.Drawing.Graphics]::FromImage($bmp); $dc = $g.GetHdc()
+        [void][W]::PrintWindow($h, $dc, 0); $g.ReleaseHdc($dc); $g.Dispose()
+        $vr = New-Object W+RECT; [void][W]::GetWindowRect($video, [ref]$vr)
+        $vid = New-Object System.Drawing.Bitmap ($vr.R - $vr.L), ($vr.B - $vr.T)
+        $vg = [System.Drawing.Graphics]::FromImage($vid); $vdc = $vg.GetHdc()
+        [void][W]::PrintWindow($video, $vdc, 2); $vg.ReleaseHdc($vdc); $vg.Dispose()
+        $full = New-Object System.Drawing.Bitmap 800, 480
+        $fg2 = [System.Drawing.Graphics]::FromImage($full); $fg2.Clear([System.Drawing.Color]::Black)   # the video plane
+        $fg2.DrawImage($vid, $vr.L - $r.L, $vr.T - $r.T); $fg2.Dispose()
+        [W]::Compose($bmp, $full); $full.Dispose(); $vid.Dispose()
+      }
       $bmp.Save((Join-Path $OutDir "screen.png"))
     }
     # the unit's front (the bezel frame with the screen over it): as shown on the desktop

@@ -220,18 +220,19 @@ public class Host implements Function<Object[], Object> {
      * missing id from the configuration named after the source and saves the registry: the media
      * player reads its sources while the firmware starts, so they take effect from the next start.
      */
-    /** Sources played from the disc drive alone (CD audio, DVD video): no player for them on
-     *  the host yet, so they keep no id here. */
-    static final java.util.Set<String> DRIVE_SOURCES = java.util.Set.of("CDPlayer", "DVDVideo");
+    /** Sources played from the disc drive alone (CD audio): no player for them on the host
+     *  yet, so they keep no id here. */
+    static final java.util.Set<String> DRIVE_SOURCES = java.util.Set.of("CDPlayer");
 
     /** The drives a source plays from (keys DriveID, DriveID2, ...; the media player builds
      *  a drive wrapper for each, and MP3's source object needs them), as firmware 2680's
      *  registry has them: MP3 files from the disc, the SD card and the hard disk; the CD
-     *  changer on the MOST bus (the source manager's autoplay, which starts the card's music
+     *  changer on the MOST bus; DVD video from the disc drive (the source manager's autoplay, which starts the card's music
      *  when it is put in, is made only once the changer's source exists, changer or not). */
     static final java.util.Map<String, String[]> SOURCE_DRIVES = java.util.Map.of(
         "MP3", new String[]{"Internal.Drive.DVD", "Internal.Drive.SD", "Internal.Drive.HD"},
-        "CDCPlayer", new String[]{"Internal.Drive.CDC"});
+        "CDCPlayer", new String[]{"Internal.Drive.CDC"},
+        "DVDVideo", new String[]{"Internal.Drive.DVD"});
 
     static void mediaSourceIds() {
         try {

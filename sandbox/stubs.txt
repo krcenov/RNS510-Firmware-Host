@@ -30,6 +30,17 @@ vdo.mm.devices.fileplayer.FilePlayer.setPlayMode(III)I host
 vdo.mm.devices.fileplayer.FilePlayer.start(I)I host
 vdo.mm.devices.fileplayer.FilePlayer.stop(I)I host
 vdo.mm.devices.fileplayer.FilePlayer.pause(I)I host
+# the video layer (DVD, TV, AUX, the camera) under the screen: fwstub.Playback.videoIn, on mediaserver
+vdo.mm.p2.video.VideoInRendererToUGL.videoInStart([I[I)I host
+vdo.mm.p2.video.VideoInRendererToUGL.videoInStop()I host
+vdo.mm.p2.video.VideoInRendererToUGL.setApertureBounds(IIII)I host
+vdo.mm.p2.video.VideoInRendererToUGL.adjustDisplayAspectRatio(S[I[I)I host
+vdo.mm.p2.video.VideoInRendererToUGL.setClippingOffset(IIII)I default
+vdo.mm.p2.video.VideoInRendererToUGL.selectVideoSource(B)I host
+vdo.mm.p2.video.VideoInRendererToUGL.isSignalPresent(Z)Z host
+vdo.awt.layer.Layer.getMaxNumberLayers()I host
+vdo.awt.layer.Layer.getNativeLayerId(I)I host
+vdo.awt.layer.Layer.setVisible(IZ)V host
 # messages to devices on the MOST bus: fwstub.Most (the built-in amplifier answers its fades)
 vdo.most.impl.net.NetWrapper.SendMsgToNative(ISSSSI[B)Z host
 # the media admin's folder reading (SD card, discs): fwstub.Media.readDir

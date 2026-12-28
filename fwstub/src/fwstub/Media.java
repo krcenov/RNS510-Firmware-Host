@@ -237,7 +237,47 @@ final class Media {
         return m.invoke(o, args);
     }
 
-    /** A disc: the folder linked at /cddos and announced; null: the empty drive. */
+    /** The video DVD in the drive (an ISO file, a drive root or a folder), for the DVD
+     *  player device (fwstub.Most, mediaserver); null if none. */
+    static volatile String dvd;
+
+    /** A video DVD: VIDEO_TS/VIDEO_TS.IFO in a folder or drive root, or that name in an
+     *  ISO image's directory (ISO 9660 / UDF bridge: the first 4 MB hold the directories). */
+    static boolean isVideoDvd(String path) {
+        File f = new File(path);
+        if (f.isDirectory()) return new File(f, "VIDEO_TS/VIDEO_TS.IFO").isFile();
+        if (!f.isFile()) return false;
+        try (java.io.InputStream in = new java.io.FileInputStream(f)) {
+            byte[] b = in.readNBytes(4 << 20);
+            return new String(b, StandardCharsets.ISO_8859_1).contains("VIDEO_TS.IFO");
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /**
+     * The drive's events, as the unit's drive firmware reports them to
+     * vdo.e60.drivesupport.cddvd.DriveJNIWrapper.eventReceived(drive, event, value, param,
+     * previous): drive 1 = DVD; events 1 loader (0 no medium, 1 inserting, 4 medium in),
+     * 2 player (1 analysing, 5 stop), 8 medium type (0 unknown, 2 data, 3 CD audio, 4 video DVD).
+     */
+    static void driveEvent(int event, int value, int previous) {
+        try {
+            Class<?> w = Class.forName("vdo.e60.drivesupport.cddvd.DriveJNIWrapper", true, Host.firmware);
+            java.lang.reflect.Method inst = w.getDeclaredMethod("getInst");
+            inst.setAccessible(true);
+            Object drv = inst.invoke(null);
+            java.lang.reflect.Method ev = w.getDeclaredMethod("eventReceived", int.class, int.class, short.class, String.class, short.class);
+            ev.setAccessible(true);
+            ev.invoke(drv, 1, event, (short) value, "", (short) previous);
+        } catch (Throwable t) {
+            Throwable c = t instanceof java.lang.reflect.InvocationTargetException ? t.getCause() : t;
+            Agent.note("host: drive event " + event, "failed: " + c);
+        }
+    }
+
+    /** A disc: a folder or drive root linked at /cddos, or an ISO image (a video DVD), and
+     *  announced; null: the empty drive. */
     static synchronized void insertDisc(String folder) {
         Object old = discMedium;
         discMedium = null;
@@ -249,9 +289,30 @@ final class Media {
                 else if (folder != null) Files.delete(link);   // the empty drive's folder
             }
             Object medium;
+            boolean video = folder != null && isVideoDvd(folder);
+            dvd = video ? folder : null;
             if (folder == null) {
                 Files.createDirectories(link);
                 medium = medium("Internal.Drive.DVD", DISC_MOUNT, "", "empty");
+                if (old != null) {                                       // the disc out
+                    driveEvent(1, 2, 4);                                 // ejecting
+                    driveEvent(8, 0, 4);                                 // no medium type
+                    driveEvent(1, 0, 2);                                 // no medium
+                }
+            } else if (video) {
+                // a video DVD: the drive reports it, the player plays it (its files aren't read)
+                Files.createDirectories(link);
+                driveEvent(1, 1, 0);                                     // inserting
+                driveEvent(1, 4, 1);                                     // medium in
+                driveEvent(2, 1, 0);                                     // analysing
+                driveEvent(8, 4, 0);                                     // a video DVD
+                driveEvent(2, 5, 1);                                     // stopped
+                String name = new File(folder).getName();
+                medium = medium("Internal.Drive.DVD", DISC_MOUNT, name.isEmpty() ? folder : name, "dvdvideo");
+                // recognised by the drive, as the media admin marks a CD audio disc: its analysis is done
+                @SuppressWarnings("unchecked")
+                Hashtable<Object, Object> m = (Hashtable<Object, Object>) medium;
+                m.put("recognition_type", "pattern");
             } else {
                 if (!run("cmd", "/c", "mklink", "/J", link.toString(), folder)) {
                     Agent.note("host: disc", "cannot link " + link + " to " + folder);
@@ -261,7 +322,9 @@ final class Media {
             }
             admin("newMediaData", medium);
             discMedium = medium;
-            Agent.note("host: disc", folder == null ? "drive empty" : "inserted: " + folder);
+            Playback.send("dvd " + (video ? folder : "-"));   // the DVD player's disc
+            if (video) Playback.send("dvdvolume " + Playback.volume);
+            Agent.note("host: disc", folder == null ? "drive empty" : (video ? "video DVD inserted: " : "inserted: ") + folder);
         } catch (Throwable t) {
             Agent.note("host: disc", "failed: " + t);
         }
