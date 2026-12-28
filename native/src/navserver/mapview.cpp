@@ -135,6 +135,8 @@ void read_colours(const std::string& path, Colours& c) {
     }
     get("/Feature/Ferry/Linecolor", c.line[kFerry]);
     get("/Labeling/Colors/Label_custom_12", c.street_text);   // maplabel.cfg: named roads use text colour 12
+    get("/Labeling/Colors/Label_custom_09", c.halo);          // white by day, black at night
+    c.halo.a = 0.85f;
     c.outline[kFerry] = c.line[kFerry];
 }
 
@@ -258,7 +260,8 @@ struct State {
     bool dirty = true;
     RoadNet* net = nullptr;
     const FeaFile* fea = nullptr;
-    Colours colours;
+    Colours colours;          // the theme shown: day or night
+    Colours day, night;       // mapconfig_day.xml / mapconfig_night.xml
     std::string font_file;   // the unit's font for street names
     std::string number_font_file;   // and for road numbers (Semibold)
     std::map<std::pair<std::string, int>, LabelStyle> label_styles;
@@ -1172,7 +1175,11 @@ void MapLayer::start(RoadNet* net, const FeaFile* fea, const std::string& map_co
     g.log = log;
     g.fea = fea;
     if (!map_config.empty()) {
-        read_colours(map_config, g.colours);
+        read_colours(map_config, g.day);
+        g.night = g.day;
+        size_t dir_end = map_config.find_last_of("\\/");
+        read_colours(map_config.substr(0, dir_end + 1) + "mapconfig_night.xml", g.night);
+        g.colours = g.day;
         // the firmware's fonts: .../tffs0/data/map/mapconfig_day.xml -> .../tffs0/lib/sys/fonts/
         size_t k = map_config.find("tffs0");
         if (k != std::string::npos) {
@@ -1242,6 +1249,15 @@ std::vector<MapLayer::Picked> MapLayer::pick(int32_t handle, int x, int y, int r
     std::vector<Picked> out;
     for (auto& h : hits) out.push_back(h.second);
     return out;
+}
+
+bool MapLayer::theme(const std::string& name) {
+    if (name != "DayColorTheme" && name != "NightColorTheme") return false;
+    std::lock_guard<std::mutex> lock(g.m);
+    g.colours = name == "NightColorTheme" ? g.night : g.day;
+    g.dirty = true;
+    if (g.log) g.log("map: theme " + name);
+    return true;
 }
 
 void MapLayer::car(double lat, double lon, double heading) {

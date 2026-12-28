@@ -1158,6 +1158,13 @@ const std::map<std::string, Handler>& handlers() {
              }
              return O("PickItemsRsp", {{"objectLocations", A(found)}});
          }},
+        // day and night colours (mapconfig_day.xml / mapconfig_night.xml)
+        {"GetThemesReq", [](const Request&) { return O("GetThemesRsp", {{"themes", A({S("DayColorTheme"), S("NightColorTheme")})}}); }},
+        {"SetThemeReq",
+         [](const Request& r) {
+             bool ok = g_map.theme(r.fields.str_of("name"));
+             return O("GetReturnCodeRsp", {{"returnCode", E(ok ? "MAP_RETURN_CODE_SUCCESS" : "MAP_RETURN_CODE_FAILURE")}});
+         }},
         {"GetPossibleScalesReq",
          [](const Request&) {
              std::vector<Value> d;

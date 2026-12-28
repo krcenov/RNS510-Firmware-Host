@@ -245,6 +245,21 @@ public class Host implements Function<Object[], Object> {
      * drive), e.g. HK_Setup_Pressed, goes to the firmware's key entry
      * EventDispatchService.handleHKey(); the file is emptied after reading.
      */
+    /** A key-file line "registry <path> <key> <value>": a string registry value written (the
+     *  car's side for settings with no input of their own, e.g. /system/settings DayNight Night). */
+    static void registry(String[] p) {
+        if (p.length < 4) { Agent.note("host: registry", "usage: registry <path> <key> <value>"); return; }
+        try {
+            Class<?> reg = Class.forName("vdo.uis.avt.RegistryHandler", true, firmware);
+            reg.getMethod("setRegistryValueAsString", String.class, String.class, String.class).invoke(null, p[1], p[2], p[3]);
+            Object now = reg.getMethod("getRegistryValueAsString", String.class, String.class).invoke(null, p[1], p[2]);
+            Agent.note("host: registry", p[1] + " " + p[2] + " = " + now);
+        } catch (Throwable t) {
+            Throwable c = t instanceof java.lang.reflect.InvocationTargetException ? t.getCause() : t;
+            Agent.note("host: registry " + p[2], "failed: " + c);
+        }
+    }
+
     static void keyInput() {
         Thread t = new Thread(() -> {
             java.nio.file.Path file = java.nio.file.Paths.get(System.getProperty("fwstub.keys", "/keys.txt"));
@@ -255,8 +270,11 @@ public class Host implements Function<Object[], Object> {
                     List<String> lines = java.nio.file.Files.readAllLines(file);
                     if (lines.isEmpty()) continue;
                     java.nio.file.Files.write(file, new byte[0]);
-                    for (String k : lines)
-                        if (!k.isBlank()) hardKey(k.trim());
+                    for (String k : lines) {
+                        if (k.isBlank()) continue;
+                        if (k.startsWith("registry ")) registry(k.trim().split("\\s+", 4));
+                        else hardKey(k.trim());
+                    }
                 } catch (Throwable x) {
                     Agent.note("host: key input", "failed: " + x);
                 }

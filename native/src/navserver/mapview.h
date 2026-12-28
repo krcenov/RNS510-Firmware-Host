@@ -57,6 +57,8 @@ public:
     void view(int32_t handle, const std::function<void(ViewState&)>& change);
     bool view_state(int32_t handle, ViewState& out);
     void car(double lat, double lon, double heading);
+    // The colour theme (SetThemeReq): "DayColorTheme" or "NightColorTheme"; false: unknown.
+    bool theme(const std::string& name);
     void route(std::vector<Pt> points);   // the guided route; empty: none
     // What is under a tap on a view (PickItemsReq): the POI icons drawn within radius
     // pixels of (x, y) in the view, nearest first.
