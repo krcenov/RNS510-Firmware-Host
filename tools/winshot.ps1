@@ -2,7 +2,7 @@
 # Licensed under the PolyForm Noncommercial License 1.0.0 (see LICENSE).
 param([int]$ProcId, [string]$OutDir)
 Add-Type -AssemblyName System.Drawing
-Add-Type @"
+$source = @"
 using System; using System.Runtime.InteropServices; using System.Collections.Generic; using System.Text;
 public class W {
   public delegate bool EnumProc(IntPtr h, IntPtr l);
@@ -33,9 +33,19 @@ public class W {
     return l;
   }
 }
-"@ -ReferencedAssemblies System.Drawing
-$i = 0
+"@
+# The helper compiled once into a DLL next to the screenshots (compiling it takes seconds),
+# again when this script changes.
+$dll = Join-Path $OutDir "winshot.dll"
+if ((Test-Path $dll) -and (Get-Item $dll).LastWriteTime -gt (Get-Item $PSCommandPath).LastWriteTime) {
+  Add-Type -Path $dll
+} else {
+  Remove-Item $dll -ErrorAction SilentlyContinue
+  Add-Type -TypeDefinition $source -ReferencedAssemblies System.Drawing -OutputAssembly $dll -OutputType Library
+  Add-Type -Path $dll
+}
 foreach ($h in [W]::Of([uint32]$ProcId)) {
+  if (-not [W]::IsWindowVisible($h)) { continue }
   $r = New-Object W+RECT; [void][W]::GetWindowRect($h, [ref]$r)
   $sb = New-Object System.Text.StringBuilder 256; [void][W]::GetClassName($h, $sb, 256)
   $w = $r.R - $r.L; $hh = $r.B - $r.T
@@ -44,7 +54,6 @@ foreach ($h in [W]::Of([uint32]$ProcId)) {
     $bmp = New-Object System.Drawing.Bitmap $w, $hh
     $g = [System.Drawing.Graphics]::FromImage($bmp); $dc = $g.GetHdc()
     [void][W]::PrintWindow($h, $dc, 2); $g.ReleaseHdc($dc); $g.Dispose()
-    $f = Join-Path $OutDir ("fw_window_$i.png"); $bmp.Save($f); "  saved $f"; $i++
     # the unit's screen: the visible 800x480 window
     if ([W]::IsWindowVisible($h) -and $w -eq 800 -and $hh -eq 480) {
       $layer = [W]::FindWindow("RNS510MapLayer", [NullString]::Value)

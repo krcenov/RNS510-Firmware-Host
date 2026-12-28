@@ -78,6 +78,10 @@ public class Agent implements ClassFileTransformer {
         }
         try {
             ClassReader cr = new ClassReader(b);
+            final int version = cr.readUnsignedShort(6);   // class file major version
+            // the screen rules (vdo/rns/ui/*Rules, no stack map frames): calls on control handlers
+            // made null-safe -- see visitMethodInsn
+            final boolean rules = name.startsWith("vdo/rns/ui/") && name.endsWith("Rules") && version < 50;
             boolean[] changed = {false};
             ClassWriter cw = new ClassWriter(0);
             // PersonalJava classes that are under another name in today's Java
@@ -153,7 +157,7 @@ public class Agent implements ClassFileTransformer {
                         }
 
                         @Override
-                        public void visitMaxs(int st, int loc) { super.visitMaxs(trace ? Math.max(st, 6) : st, loc); }
+                        public void visitMaxs(int st, int loc) { super.visitMaxs(Math.max(st, trace ? 6 : rules ? st + 2 : st), loc); }
 
                         @Override
                         public void visitLdcInsn(Object v) {
@@ -190,6 +194,37 @@ public class Agent implements ClassFileTransformer {
                             if (owner.equals("com/windriver/awt/windawt/WindGraphics")) {
                                 changed[0] = true;
                                 owner = "java/awt/Graphics";
+                            }
+                            // A screen rule calls a control's handler (getCommand("App_Control")): on the
+                            // unit every control exists; here an application whose native side is missing
+                            // (the radio without a radio source) has not created its controls, the handler
+                            // is null, and the rule would stop at that call -- with it the hard key or event
+                            // it was passing on. The call is skipped (its default result) and the rule goes on.
+                            Type[] a = Type.getArgumentTypes(d);
+                            if (rules && op == Opcodes.INVOKEVIRTUAL && owner.endsWith("ControlHandler") &&
+                                (a.length == 0 || (a.length == 1 && a[0].getSize() == 1))) {
+                                changed[0] = true;
+                                jdk.internal.org.objectweb.asm.Label call = new jdk.internal.org.objectweb.asm.Label(),
+                                                                    done = new jdk.internal.org.objectweb.asm.Label();
+                                if (a.length == 1) super.visitInsn(Opcodes.SWAP);        // handler on top
+                                super.visitInsn(Opcodes.DUP);
+                                super.visitJumpInsn(Opcodes.IFNONNULL, call);
+                                super.visitInsn(Opcodes.POP);                             // the null handler
+                                if (a.length == 1) super.visitInsn(Opcodes.POP);          // its argument
+                                switch (Type.getReturnType(d).getSort()) {
+                                    case Type.VOID: break;
+                                    case Type.LONG: super.visitInsn(Opcodes.LCONST_0); break;
+                                    case Type.FLOAT: super.visitInsn(Opcodes.FCONST_0); break;
+                                    case Type.DOUBLE: super.visitInsn(Opcodes.DCONST_0); break;
+                                    case Type.ARRAY: case Type.OBJECT: super.visitInsn(Opcodes.ACONST_NULL); break;
+                                    default: super.visitInsn(Opcodes.ICONST_0);
+                                }
+                                super.visitJumpInsn(Opcodes.GOTO, done);
+                                super.visitLabel(call);
+                                if (a.length == 1) super.visitInsn(Opcodes.SWAP);        // back: handler, argument
+                                super.visitMethodInsn(op, owner, n, d, itf);
+                                super.visitLabel(done);
+                                return;
                             }
                             super.visitMethodInsn(op, owner, n, d, itf);
                         }

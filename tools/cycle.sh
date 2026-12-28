@@ -4,7 +4,9 @@
 # One firmware run: stop the previous run's navserver and JVM (PID files in the sandbox),
 # build the native core, navserver and the agent, write the protocol table, refresh the sandbox's own
 # files (sandbox/), start navserver and the firmware, wait, summarise, screenshot.
-#   cycle.sh <boot name> [seconds after nav start-up] [FWTRACE prefixes]
+#   cycle.sh <boot name> [extra seconds after nav start-up] [FWTRACE prefixes]
+# The extra wait defaults to 0: pass it when a check needs what loads after start-up
+# (the map view, POIs, house numbers).
 # The map disc (folder or ISO): RNS510_DISC, e.g. set in tools/local.sh (not in git).
 H=$(cd "$(dirname "$0")/.." && pwd)
 [ -f "$H/tools/local.sh" ] && . "$H/tools/local.sh"
@@ -12,9 +14,14 @@ H=$(cd "$(dirname "$0")/.." && pwd)
 S=$H/firmware_re/sandbox
 cd "$S" || exit 1
 for f in navserver.pid jvm.pid; do
-  [ -f $f ] && taskkill //F //PID "$(cat $f)" >/dev/null 2>&1; rm -f $f
+  if [ -f $f ]; then
+    pid=$(cat $f)
+    taskkill //F //PID "$pid" >/dev/null 2>&1
+    # until it has gone (navserver's ports free again)
+    for i in $(seq 1 50); do tasklist //FI "PID eq $pid" //NH | grep -q " $pid " || break; sleep 0.1; done
+  fi
+  rm -f $f
 done
-sleep 2
 cp -r "$H/sandbox/." "$S/"
 python "$H/native/build.py" 2>&1 | grep -i " error\|error C"
 (cd "$H/fwstub" && sh build.sh 2>&1 | grep -i "error") 
@@ -31,8 +38,10 @@ for i in $(seq 1 30); do
   p=$(jps -l | grep vdo.rio.impl.fwk.Main | cut -d' ' -f1 | grep -v "^${before:-none}$" | head -1)
   [ -n "$p" ] && echo $p > jvm.pid && break; sleep 1
 done
-for i in $(seq 1 40); do grep -q "Finished NavigationController" "$1.log" && break; sleep 5; done
-sleep "${2:-45}"
+for i in $(seq 1 200); do grep -q "Finished NavigationController" "$1.log" && break; sleep 1; done
+# until the HMI has shown its first screen (the current menu set)
+for i in $(seq 1 60); do grep -q "key = CurrentMenuMK2" "$1.log" && break; sleep 1; done
+[ -n "$2" ] && sleep "$2"
 echo "engine exchanges: $(grep -c -- '->' navserver.log)"
 grep "UNKNOWN" navserver.log | head -5 | cut -c1-200
 grep -n "OSGi Fwk ERROR\|Exception in thread" "$1.log" | tail -4 | cut -c1-220
