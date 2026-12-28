@@ -36,7 +36,7 @@ public class Host implements Function<Object[], Object> {
             initialContext();
             sleep(2000);
             javaAnimations();                         // widget animations played by the firmware's Java player
-            carUnits();                               // the car's units: km, degrees Celsius
+            HostMenu.applyAll();                      // the coding and the car's settings (host.properties)
             normalRunDown();                          // the unit was switched off normally last time
                                                       // (read when the HMI turns on; the user registry is up now)
             mediaSourceIds();                         // the media sources' data source ids (from the next start)
@@ -161,20 +161,6 @@ public class Host implements Function<Object[], Object> {
             Agent.note("host: registry", "NEW_ANIMATION_ENABLED = false (Java animation player)");
         } catch (Throwable t) {
             Agent.note("host: registry NEW_ANIMATION_ENABLED", "failed: " + t);
-        }
-    }
-
-    /** The car's display units (registry /system/settings, read by the unit application;
-     *  unset it falls back to miles): km and degrees Celsius. */
-    static void carUnits() {
-        try {
-            Class<?> reg = Class.forName("vdo.uis.avt.RegistryHandler", true, firmware);
-            java.lang.reflect.Method set = reg.getMethod("setRegistryValueAsString", String.class, String.class, String.class);
-            set.invoke(null, "system/settings", "DistanceUnit", "km");
-            set.invoke(null, "system/settings", "TemperatureUnit", "C");
-            Agent.note("host: registry", "DistanceUnit = km, TemperatureUnit = C");
-        } catch (Throwable t) {
-            Agent.note("host: registry units", "failed: " + t);
         }
     }
 

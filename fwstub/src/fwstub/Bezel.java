@@ -115,6 +115,7 @@ final class Bezel {
         front.addMouseMotionListener(input);
         front.addMouseWheelListener(input);
         frame.setTitle("RNS 510");
+        frame.setMenuBar(HostMenu.create());     // the coding and the car's settings
         frame.setResizable(false);
         frame.setLayout(new BorderLayout());
         frame.add(front, BorderLayout.CENTER);
