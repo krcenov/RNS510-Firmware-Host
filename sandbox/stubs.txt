@@ -13,7 +13,31 @@ vdo.sf.diag.configadaptor.EcuDataServiceImpl.setRegistryData(I[BIBB)I host
 vdo.sf.diag.configadaptor.EcuDataServiceImpl.getRegistryData(III)[B host
 vdo.sf.diag.configadaptor.EcuDataServiceImpl.getItemSize(II)I host
 vdo.sf.diag.configadaptor.EcuDataServiceImpl.deleteRegistryItem(II)Z host
+# the file players (MP3, WMA) and their event queue: fwstub.Playback, on mediaserver
+vdo.mm.svc.dispatcher.JNIDispatcher.create(I)I host
+vdo.mm.svc.dispatcher.JNIDispatcher.destroy(I)I host
+vdo.mm.svc.dispatcher.JNIDispatcher.terminate(I)I host
+vdo.mm.svc.dispatcher.JNIDispatcher.waitForMsg(I)I host
+vdo.mm.svc.dispatcher.JNIDispatcher.getMsgData(I[B)I host
+vdo.mm.devices.fileplayer.FilePlayer.create(Ljava/lang/String;I)I host
+vdo.mm.devices.fileplayer.FilePlayer.destroy(I)I host
+vdo.mm.devices.fileplayer.FilePlayer.realize(I)I host
+vdo.mm.devices.fileplayer.FilePlayer.deallocate(I)I host
+vdo.mm.devices.fileplayer.FilePlayer.setMediaLocator(ILjava/lang/String;)I host
+vdo.mm.devices.fileplayer.FilePlayer.setMediaLocatorAndTime(ILjava/lang/String;I)I host
+vdo.mm.devices.fileplayer.FilePlayer.setMediaTime(II)I host
+vdo.mm.devices.fileplayer.FilePlayer.setPlayMode(III)I host
+vdo.mm.devices.fileplayer.FilePlayer.start(I)I host
+vdo.mm.devices.fileplayer.FilePlayer.stop(I)I host
+vdo.mm.devices.fileplayer.FilePlayer.pause(I)I host
+# messages to devices on the MOST bus: fwstub.Most (the built-in amplifier answers its fades)
+vdo.most.impl.net.NetWrapper.SendMsgToNative(ISSSSI[B)Z host
 # the media admin's folder reading (SD card, discs): fwstub.Media.readDir
 vdo.svc.media.dirscan.ContainerReader.readDir(Ljava/lang/String;)[B host
+# ... and its content scan, entry by entry: fwstub.Media.dir*
+vdo.svc.media.dirscan.Directory.open(Ljava/lang/String;)I host
+vdo.svc.media.dirscan.Directory.read(ILjava/lang/String;)[B host
+vdo.svc.media.dirscan.Directory.rewind(I)V host
+vdo.svc.media.dirscan.Directory.close(I)V host
 # state queries the start-up waits on: the driver is there
 vdo.e60.drivesupport.cddvd.DriveJNIWrapper.isStarted()Z true

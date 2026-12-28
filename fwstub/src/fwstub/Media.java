@@ -63,6 +63,68 @@ final class Media {
         return out.toByteArray();
     }
 
+    /** Open folder listings of Directory (handle -> entries and the next one to read). */
+    private static final java.util.Map<Integer, Object[]> DIRS = new java.util.HashMap<>();
+    private static int nextDir = 1;
+
+    /**
+     * vdo.svc.media.dirscan.Directory.open(path): a handle (0 = no such folder) for the media
+     * admin's content scan, which walks a medium entry by entry with read(handle, path).
+     */
+    static synchronized int dirOpen(String path) {
+        String[] names = new File(path).list();
+        if (names == null) return 0;
+        Arrays.sort(names, String.CASE_INSENSITIVE_ORDER);
+        int h = nextDir++;
+        if (nextDir == Integer.MAX_VALUE) nextDir = 1;
+        DIRS.put(h, new Object[]{path, names, 0});
+        return h;
+    }
+
+    /** Directory.read(handle, path): the next entry, byte 0 = 1 for a folder, then the name in
+     *  UTF-8; null after the last. */
+    static synchronized byte[] dirRead(int h) {
+        Object[] d = DIRS.get(h);
+        if (d == null) return null;
+        String[] names = (String[]) d[1];
+        int i = (Integer) d[2];
+        if (i >= names.length) return null;
+        d[2] = i + 1;
+        byte[] n = names[i].getBytes(StandardCharsets.UTF_8);
+        byte[] r = new byte[n.length + 1];
+        r[0] = (byte) (new File((String) d[0], names[i]).isDirectory() ? 1 : 0);
+        System.arraycopy(n, 0, r, 1, n.length);
+        return r;
+    }
+
+    static synchronized void dirRewind(int h) {
+        Object[] d = DIRS.get(h);
+        if (d != null) d[2] = 0;
+    }
+
+    static synchronized void dirClose(int h) {
+        DIRS.remove(h);
+    }
+
+    static final String HD_MOUNT = "/hdb1";
+
+    /**
+     * The unit's hard disk: its music partition (the jukebox) at /hdb1, a folder of the
+     * sandbox (the unit's own, kept between runs). Announced as the native media layer does
+     * at start (drive Internal.Drive.HD) and reported to its drive admin with its volume.
+     */
+    static synchronized void hardDisk() {
+        try {
+            Path dir = sandboxPath(HD_MOUNT);
+            Files.createDirectories(dir);
+            admin("newMediaData", medium("Internal.Drive.HD", HD_MOUNT, "", "file"));
+            driveStatus("Internal.Drive.HD", HD_MOUNT, dir.toFile(), STATUS_OK);
+            Agent.note("host: hard disk", HD_MOUNT + " = " + dir);
+        } catch (Throwable t) {
+            Agent.note("host: hard disk", "failed: " + t);
+        }
+    }
+
     /** The card: the folder linked at /sda and announced; an earlier card is ejected first. */
     static synchronized void insertSd(String folder) {
         ejectSd();
@@ -79,6 +141,9 @@ final class Media {
             Object medium = medium("Internal.Drive.SD", SD_MOUNT, new File(folder).getName(), "file");
             admin("newMediaData", medium);
             sdMedium = medium;
+            // as a card goes in: no medium, inserting, then the card and its volume
+            for (short s : new short[]{MEDIA_OUT, MEDIA_INSERTING}) driveStatus("Internal.Drive.SD", SD_MOUNT, null, s);
+            driveStatus("Internal.Drive.SD", SD_MOUNT, new File(folder), STATUS_OK);
             Agent.note("host: SD card", "inserted: " + folder);
         } catch (Throwable t) {
             Agent.note("host: SD card", "failed: " + t);
@@ -89,13 +154,87 @@ final class Media {
         Object medium = sdMedium;
         sdMedium = null;
         try {
-            if (medium != null) admin("mediaDataDeallocated", medium);
+            if (medium != null) {
+                admin("mediaDataDeallocated", medium);
+                for (short s : new short[]{MEDIA_EJECTING, MEDIA_OUT}) driveStatus("Internal.Drive.SD", SD_MOUNT, null, s);
+            }
         } catch (Throwable t) {
             Agent.note("host: SD card", "eject failed: " + t);
         }
         Path link = sandboxPath(SD_MOUNT);
         if (Files.exists(link, java.nio.file.LinkOption.NOFOLLOW_LINKS)) unlink(link);
         if (medium != null) Agent.note("host: SD card", "ejected");
+    }
+
+    /**
+     * The drive's state as the unit's mass storage drive (an MOST function block) reports it to
+     * its drive admin (vdo.svc.mm.da.msd.MsdAdmin, service DriveAdmin, drive.admin.device =
+     * the drive), as vdo.svc.mm.da.msd.Listener.driveStatusStatus passes it on: drive state,
+     * loader, locks and the volumes. The file manager (vdo.svc.fm DriveMonitor) registers a
+     * volume service for each volume it hears of, which the MP3 source waits for; the source
+     * manager's autoplay starts a card's music on the loader's way through "loading". With a
+     * folder: one FAT32 read-write volume named after the mount point (/sda); else none.
+     */
+    static final short STATUS_OK = 1, MEDIA_OUT = 5, MEDIA_EJECTING = 6, MEDIA_INSERTING = 7;
+
+    static void driveStatus(String drive, String mount, File folder, short status) {
+        try {
+            Object admin = null;
+            Class<?> da = Class.forName("vdo.svc.driveadmin.DriveAdmin", true, Host.firmware);
+            Class<?> lax = Class.forName("vdo.fwa.impl.jlax.LAXAdaptor", true, Host.firmware);
+            java.lang.reflect.Method gbc = lax.getDeclaredMethod("getBundleContext");
+            gbc.setAccessible(true);
+            Object ctx = gbc.invoke(null);
+            Class<?> bc = Class.forName("org.osgi.framework.BundleContext", true, Host.firmware);
+            Object[] refs = (Object[]) bc.getMethod("getServiceReferences", String.class, String.class)
+                                         .invoke(ctx, da.getName(), "(drive.admin.device=" + drive + ")");
+            if (refs != null && refs.length > 0)
+                admin = bc.getMethod("getService", Class.forName("org.osgi.framework.ServiceReference", true, Host.firmware))
+                          .invoke(ctx, refs[0]);
+            if (admin == null) { Agent.note("host: drive " + drive, "no drive admin"); return; }
+            Class<?> info = Class.forName("vdo.p2.most.smsdcontrol.DriveStatusInfo", true, Host.firmware);
+            Object vols;
+            if (folder != null) {
+                long total = folder.getTotalSpace(), free = folder.getUsableSpace();
+                Object v = info.getConstructor(String.class, String.class, short.class, short.class, short.class,
+                                               int.class, int.class, int.class, int.class, short.class)
+                               .newInstance(mount, folder.getName(),
+                                            (short) 1,                 // MSD_VOL_STATUS_OK
+                                            (short) 2,                 // MSD_FILESYSTEMTYPE_FAT32
+                                            (short) 2,                 // MSD_ReadWrite_Access
+                                            (int) (total >>> 32), (int) total, (int) (free >>> 32), (int) free,
+                                            (short) 1);                // MSD_PARTITIONTYPE_PRIMARY
+                vols = java.lang.reflect.Array.newInstance(info, 1);
+                java.lang.reflect.Array.set(vols, 0, v);
+            } else {
+                vols = java.lang.reflect.Array.newInstance(info, 0);
+            }
+            final Object msd = admin;
+            java.util.function.Function<String, Object> field = n -> {
+                try {
+                    java.lang.reflect.Field f = msd.getClass().getDeclaredField(n);
+                    f.setAccessible(true);
+                    return f.get(msd);
+                } catch (Exception e) { throw new RuntimeException(e); }
+            };
+            Object state = field.apply("m_driveStateImpl"), loader = field.apply("m_loaderImpl"),
+                   lock = field.apply("m_lockImpl"), volumes = field.apply("m_volumeAdminImpl");
+            call(state, "driveStatus", new Class<?>[]{short.class, long.class}, status, 0L);
+            call(loader, "driveStatus", new Class<?>[]{short.class}, status);
+            call(lock, "volumeStatus", new Class<?>[]{vols.getClass()}, vols);
+            call(volumes, "volumeStatus", new Class<?>[]{vols.getClass()}, vols);
+            Agent.note("host: drive " + drive, "status " + status + (folder != null ? ", volume " + mount : ""));
+        } catch (Throwable t) {
+            Throwable c = t instanceof java.lang.reflect.InvocationTargetException ? t.getCause() : t;
+            Agent.note("host: drive " + drive, "status failed: " + c);
+        }
+    }
+
+    /** A method of a firmware object whose class isn't public. */
+    static Object call(Object o, String name, Class<?>[] types, Object... args) throws Exception {
+        java.lang.reflect.Method m = o.getClass().getMethod(name, types);
+        m.setAccessible(true);
+        return m.invoke(o, args);
     }
 
     /** A disc: the folder linked at /cddos and announced; null: the empty drive. */

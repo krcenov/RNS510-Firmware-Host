@@ -742,6 +742,14 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
             fail("navserver didn't start:\n" + tail(read_text(nav_log), 1500));
     }
 
+    // the unit's file players (MP3/WMA), for the firmware's FilePlayer through the host
+    DWORD media_pid = 0;
+    std::wstring media_log = sandbox + L"\\mediaserver.log";
+    DeleteFileW(media_log.c_str());
+    HANDLE media = start(app + L"\\mediaserver.exe", {R + L"mediaserver.log", L"4720"}, app,
+                         sandbox + L"\\mediaserver.out", &media_pid);
+    write_pid(sandbox + L"\\mediaserver.pid", media_pid);
+
     // the firmware's Java application, as the unit starts it (R:\ = the unit's root)
     std::wstring cp;
     for (const char* j : kClassPath)
@@ -777,7 +785,9 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     GetExitCodeProcess(jvm, &code);
     say("firmware exited (%lu)", code);
     TerminateProcess(nav, 0);
+    TerminateProcess(media, 0);
     WaitForSingleObject(nav, 5000);
+    WaitForSingleObject(media, 5000);
     clean_up();
     ReleaseMutex(single);
     return static_cast<int>(code);

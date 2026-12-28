@@ -206,6 +206,18 @@ public class Agent implements ClassFileTransformer {
                         }
 
                         @Override
+                        public void visitFieldInsn(int op, String owner, String n, String d) {
+                            // the unit's file separator: the firmware builds paths with File.separator
+                            // and compares them with its own "/" ones (the MP3 source looks for the
+                            // SD card's volume as "/root/sda"); Windows takes "/" in paths too
+                            if (op == Opcodes.GETSTATIC && owner.equals("java/io/File")) {
+                                if (n.equals("separator")) { changed[0] = true; super.visitLdcInsn("/"); return; }
+                                if (n.equals("separatorChar")) { changed[0] = true; super.visitIntInsn(Opcodes.BIPUSH, '/'); return; }
+                            }
+                            super.visitFieldInsn(op, owner, n, d);
+                        }
+
+                        @Override
                         public void visitLdcInsn(Object v) {
                             if ("service.pid".equals(v) && name.equals("vdo/rio/tools/cm/XMLConfigurationAdminImpl")) {
                                 changed[0] = true;   // a factory configuration is found by its XML pid (below)

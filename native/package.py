@@ -4,11 +4,11 @@
 
     python native/package.py
 
-Builds the native core, navserver and the launcher (native/build.py), then appends to the
+Builds the native core, navserver, mediaserver and the launcher (native/build.py), then appends to the
 launcher everything it unpacks on first start:
   runtime/        a Java runtime trimmed to the modules the firmware and the agent use (jlink)
   fwstub.jar      the agent (build it first: sh fwstub/build.sh)
-  navserver.exe, rns510core.dll
+  navserver.exe, mediaserver.exe, rns510core.dll
   sandbox/        the host's sandbox files (sandbox/ in the repository)
 
 Appended format: per file, u16 path length, path (UTF-8, "/"), u64 size, u64 deflated size,
@@ -74,7 +74,7 @@ def files():
     if not os.path.exists(jar):
         sys.exit("fwstub/fwstub.jar missing: build it first (sh fwstub/build.sh)")
     out.append(("fwstub.jar", jar))
-    for n in ("navserver.exe", "rns510core.dll"):
+    for n in ("navserver.exe", "mediaserver.exe", "rns510core.dll"):
         p = os.path.join(BUILD, n)
         if not os.path.exists(p):
             sys.exit("%s missing in native/build" % n)

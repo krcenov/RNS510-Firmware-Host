@@ -31,19 +31,24 @@ public class Host implements Function<Object[], Object> {
             PWR.add(2);                               // ... to run-up (full power: the devices go to D0)
             sleep(3000);
             initialContext();                         // the context showing when the unit was switched off
-            lifecycleRunUp();                         // the native lifecycle manager: services to D0
+            lifecycleRunUp(false);                    // the native lifecycle manager: services to D0
             allContextsAvailable();                   // ... and at the end of run-up: every context may show
             initialContext();
             sleep(2000);
             javaAnimations();                         // widget animations played by the firmware's Java player
+            Most.up();                                // the car's MOST bus: the network and its devices
+            Media.hardDisk();                         // the unit's hard disk (its music partition)
             HostMenu.applyAll();                      // the coding and the car's settings (host.properties)
             normalRunDown();                          // the unit was switched off normally last time
                                                       // (read when the HMI turns on; the user registry is up now)
             mediaSourceIds();                         // the media sources' data source ids (from the next start)
+            unitHardware();                           // the unit's drives: SD slot, hard disk (from the next start)
             IPC.add(Host::triggerMessage);
             keyInput();                               // hard keys from the key file
             touchInput();                             // touches from the touch file
             Bezel.show();                             // the unit's front: the screen in the bezel photo, its buttons and knobs
+            sleep(5000);
+            lifecycleRunUp(true);                     // the lazy services, once the HMI is up (the SD card's content scan)
         }, "fwstub host: car");
         t.setDaemon(true);
         t.start();
@@ -57,8 +62,11 @@ public class Host implements Function<Object[], Object> {
      * vdo.fwa.impl.jlax.LAXAdaptor.performAction(receptor id, 2 = run-up/D0, params)
      * for every service in BootConfig/JLAXServiceMapping.properties (numeric order);
      * as an extended power service (params {1}) if it is one, else as a plain one.
+     * The lazy ones (vdo.svc.media.LazySDNexusPowerManager: the SD card's content scan) run
+     * up later, once the HMI is on: lazy = true runs those, false all others. Run up with the
+     * rest, the scan's request (made when the card arrives, after run-up) would wait forever.
      */
-    static void lifecycleRunUp() {
+    static void lifecycleRunUp(boolean lazy) {
         try {
             ClassLoader cl = firmware;
             if (cl == null) { Agent.note("host: lifecycle", "no firmware class loader yet"); return; }
@@ -75,6 +83,7 @@ public class Host implements Function<Object[], Object> {
             // like the unit's lifecycle manager, services run up in parallel branches: each on its
             // own thread, waited for at most 5 s (navigation waits for the navigation engine)
             int ok = 0, waiting = 0;
+            ids.entrySet().removeIf(e -> e.getValue().contains("Lazy") != lazy);
             for (Map.Entry<Integer, String> e : ids.entrySet()) {
                 // the amplifier coding: after the registry's run-up (it reloads the registry) and
                 // before the audio device's, which reads it
@@ -94,7 +103,7 @@ public class Host implements Function<Object[], Object> {
                 if (t.isAlive()) { waiting++; Agent.note("host: run-up of " + e.getKey() + " " + e.getValue(), "still running after 5 s"); }
                 else if (done[0]) ok++;
             }
-            Agent.note("host: lifecycle run-up", ok + " of " + ids.size() + " services to D0, " + waiting + " still running");
+            Agent.note("host: lifecycle run-up" + (lazy ? " (lazy)" : ""), ok + " of " + ids.size() + " services to D0, " + waiting + " still running");
         } catch (Throwable t) {
             Agent.note("host: lifecycle run-up", "failed: " + t);
         }
@@ -204,18 +213,25 @@ public class Host implements Function<Object[], Object> {
      * the multimedia layer's presentation space configuration of the same name (configuration
      * admin, factory MEXICO_MULTIMEDIA: NAME, DATASOURCE). The firmware's registry has the ids
      * of some sources (DAB, MDI, the phone, AV) but not of the ones that depend on the unit's
-     * hardware -- the tuner (FM, AM, RadioTP), the drive (CD, DVD, MP3: left out, see DRIVE_SOURCES),
+     * hardware -- the tuner (FM, AM, RadioTP), the drive (CD, DVD: left out, see DRIVE_SOURCES; MP3),
  * TV, the camera, Aux;
      * on the unit those come from outside the Java application. Without them those sources are
      * never created (the radio has no radio source, and none of its controls). This fills each
      * missing id from the configuration named after the source and saves the registry: the media
      * player reads its sources while the firmware starts, so they take effect from the next start.
      */
-    /** Sources played from a drive (the DVD drive, the hard disk, the SD cards): their source
-     *  objects need the media player's drives (getDriveWrapper), which it builds from the
-     *  unit's native media layer; without them the source manager's start fails, so they keep
-     *  no id here. */
-    static final java.util.Set<String> DRIVE_SOURCES = java.util.Set.of("CDPlayer", "CDCPlayer", "DVDVideo", "MP3");
+    /** Sources played from the disc drive alone (CD audio, DVD video): no player for them on
+     *  the host yet, so they keep no id here. */
+    static final java.util.Set<String> DRIVE_SOURCES = java.util.Set.of("CDPlayer", "DVDVideo");
+
+    /** The drives a source plays from (keys DriveID, DriveID2, ...; the media player builds
+     *  a drive wrapper for each, and MP3's source object needs them), as firmware 2680's
+     *  registry has them: MP3 files from the disc, the SD card and the hard disk; the CD
+     *  changer on the MOST bus (the source manager's autoplay, which starts the card's music
+     *  when it is put in, is made only once the changer's source exists, changer or not). */
+    static final java.util.Map<String, String[]> SOURCE_DRIVES = java.util.Map.of(
+        "MP3", new String[]{"Internal.Drive.DVD", "Internal.Drive.SD", "Internal.Drive.HD"},
+        "CDCPlayer", new String[]{"Internal.Drive.CDC"});
 
     static void mediaSourceIds() {
         try {
@@ -240,6 +256,14 @@ public class Host implements Function<Object[], Object> {
             for (String name : names == null ? new String[0] : names) {
                 if (DRIVE_SOURCES.contains(name)) continue;
                 Object node = rn.getMethod("getNode", String.class).invoke(sources, name);
+                String[] drives = SOURCE_DRIVES.get(name);
+                for (int i = 0; drives != null && i < drives.length; i++) {
+                    String key = i == 0 ? "DriveID" : "DriveID" + (i + 1);
+                    if (rn.getMethod("getString", String.class, String.class).invoke(node, key, null) == null) {
+                        rn.getMethod("putString", String.class, String.class).invoke(node, key, drives[i]);
+                        written.add(name + " " + key + "=" + drives[i]);
+                    }
+                }
                 Object id = rn.getMethod("getString", String.class, String.class).invoke(node, "ID", null);
                 if (id != null) continue;
                 // the configuration named after the source: the name itself, or with the
@@ -257,6 +281,35 @@ public class Host implements Function<Object[], Object> {
         } catch (Throwable t) {
             Throwable c = t instanceof java.lang.reflect.InvocationTargetException ? t.getCause() : t;
             Agent.note("host: media sources", "failed: " + c);
+        }
+    }
+
+    /**
+     * The unit's hardware as its native side records it in the system registry, /config:
+     * SdCardCount (SD slots) and HardDisk (1 = fitted). The source manager reads them when it
+     * starts (EntVarianceSvcImpl): without an SD slot it never plays a card's music
+     * (MP3.isMediaAvailableOnSD) and takes the card as analysed before it is. Written once
+     * and saved, so they hold from the next start.
+     */
+    static void unitHardware() {
+        try {
+            Class<?> reg = Class.forName("vdo.uis.avt.RegistryHandler", true, firmware);
+            Class<?> rn = Class.forName("vdo.bsl.svc.reg.RegistryNode", true, firmware);
+            Object config = reg.getMethod("getRegistryNode", String.class).invoke(null, "/config");
+            if (config == null) { Agent.note("host: unit hardware", "no /config"); return; }
+            java.util.List<String> written = new java.util.ArrayList<>();
+            for (String[] kv : new String[][]{{"SdCardCount", "1"}, {"HardDisk", "1"}}) {
+                int now = (Integer) rn.getMethod("getInt", String.class, int.class).invoke(config, kv[0], -1);
+                if (now == -1) {
+                    rn.getMethod("putInt", String.class, int.class).invoke(config, kv[0], Integer.parseInt(kv[1]));
+                    written.add(kv[0] + "=" + kv[1]);
+                }
+            }
+            if (!written.isEmpty()) rn.getMethod("flush").invoke(config);
+            Agent.note("host: unit hardware", written.isEmpty() ? "known" : "written (from the next start): " + written);
+        } catch (Throwable t) {
+            Throwable c = t instanceof java.lang.reflect.InvocationTargetException ? t.getCause() : t;
+            Agent.note("host: unit hardware", "failed: " + c);
         }
     }
 
@@ -609,6 +662,18 @@ public class Host implements Function<Object[], Object> {
                 return null;
             case "vdo.svc.media.dirscan.ContainerReader.readDir(Ljava/lang/String;)[B":
                 return Media.readDir((String) a[2]);
+            case "vdo.svc.media.dirscan.Directory.open(Ljava/lang/String;)I":
+                return Media.dirOpen((String) a[2]);
+            case "vdo.svc.media.dirscan.Directory.read(ILjava/lang/String;)[B":
+                return Media.dirRead((Integer) a[2]);
+            case "vdo.svc.media.dirscan.Directory.rewind(I)V":
+                Media.dirRewind((Integer) a[2]);
+                return null;
+            case "vdo.svc.media.dirscan.Directory.close(I)V":
+                Media.dirClose((Integer) a[2]);
+                return null;
+            case "vdo.most.impl.net.NetWrapper.SendMsgToNative(ISSSSI[B)Z":
+                return Most.send((Integer) a[2], (Short) a[3], (Short) a[4], (Short) a[5], (Short) a[6], (byte[]) a[8]);
             case "vdo.sf.diag.configadaptor.EcuDataServiceImpl.setRegistryData(I[BIBB)I":
                 return Nvr.set((Integer) a[2], (byte[]) a[3], (Integer) a[4]);
             case "vdo.sf.diag.configadaptor.EcuDataServiceImpl.getRegistryData(III)[B":
@@ -629,6 +694,8 @@ public class Host implements Function<Object[], Object> {
                 return m;
             }
             default:
+                Object r = Playback.apply(key, a);   // the file players and their event queue
+                if (r != Playback.NONE) return r;
                 Agent.note("host: no handler for " + key, "returning null");
                 return null;
         }

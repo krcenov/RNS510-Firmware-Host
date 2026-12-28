@@ -49,6 +49,15 @@ if(WIN32)
   target_link_libraries(navserver PRIVATE ws2_32 d2d1 dwrite windowscodecs ole32)
 endif()
 
+# the unit's file players (MP3/WMA from the SD card, the disc, the hard disk) on Media Foundation
+if(WIN32)
+  add_executable(mediaserver src/mediaserver/mediaserver.cpp)
+  target_link_libraries(mediaserver PRIVATE ws2_32 mfplat mfplay mfuuid ole32)
+  if(MSVC)
+    target_compile_options(mediaserver PRIVATE /O2 /utf-8 /W3 /EHsc)
+  endif()
+endif()
+
 # the launcher (rns510host.exe): firmware disc + map disc -> sandbox, navserver, the firmware
 if(WIN32)
   add_executable(rns510host WIN32 src/launcher/launcher.cpp src/launcher/frg.cpp src/navserver/disc.cpp
