@@ -46,7 +46,7 @@ constexpr double kFarViews = 3.5;              // 2.5D: how far ahead is drawn, 
 constexpr int kFeaNewPerFrame = 96;
 constexpr float kStreetFontPx = 15.0f;          // street names
 constexpr int kMaxLabels = 24;
-constexpr int kMaxShields = 10;
+constexpr int kMaxShields = 40;              // the overlap rule thins them
 constexpr float kNumberFontPx = 14.0f;          // road numbers
 constexpr int64_t kLabelMaxScale = 20000;       // street names up to 1:20,000 (mp0: the generalised layers have no names)            // background parcels decoded per frame
 constexpr int64_t kFeaMaxParcels = 2500;       // more in one view: not drawn   // 2.5D: the map plane's tilt and the camera's field of view (degrees)
@@ -875,8 +875,12 @@ void Renderer::draw_labels(ID2D1DeviceContext* dc, const Frame& f, float x0, flo
                     shields.push_back({lb.route_class, lb.group, &st->second, text, sp});
                 }
             }
-        std::stable_sort(shields.begin(), shields.end(), [](const Shield& a, const Shield& b) {
-            return a.cls != b.cls ? a.cls < b.cls : a.group > b.group;
+        // best route class and importance first; then nearest the car (the anchor)
+        auto from_car = [&](const Shield& x) { return std::hypot(x.at.x - f.ax, x.at.y - f.ay); };
+        std::stable_sort(shields.begin(), shields.end(), [&](const Shield& a, const Shield& b) {
+            if (a.cls != b.cls) return a.cls < b.cls;
+            if (a.group != b.group) return a.group > b.group;
+            return from_car(a) < from_car(b);
         });
         int shown = 0;
         std::map<std::string, int> per_code;
