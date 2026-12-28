@@ -46,6 +46,8 @@ public:
     // firmware's mapconfig_day.xml (colours), may be empty.
     void start(RoadNet* net, const class FeaFile* fea, const std::string& map_config,
                std::function<void(const std::string&)> log = nullptr);
+    // The disc's countries (eeu.ctr index -> ISO 3166 alpha-3): road-number label styles.
+    void countries(std::vector<std::string> iso3_by_index);
     void view(int32_t handle, const std::function<void(ViewState&)>& change);
     bool view_state(int32_t handle, ViewState& out);
     void car(double lat, double lon, double heading);

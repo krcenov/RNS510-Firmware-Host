@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <vector>
 
 #include "disc.h"
@@ -23,6 +24,8 @@ struct Feature {
     uint8_t category = 0, type = 0, style = 0, scale_flags = 0;
     std::vector<Pt> pts;                         // degrees
     std::vector<std::pair<size_t, size_t>> parts;   // [begin, end) of each ring / polyline
+    std::vector<uint8_t> attr;                   // the raw attribute bytes
+    std::string name;                            // the first name (road numbers: the number)
 };
 
 enum { kFeaLine = 1, kFeaPoly = 2, kFeaPoint = 4, kFeaRoad = 8, kFeaLabel = 16 };

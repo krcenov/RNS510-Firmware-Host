@@ -642,7 +642,15 @@ void guidance_began(RouteP r) {
                 g_car.heading = static_cast<float>(heading);
                 g_car.speed = static_cast<float>(along >= R.length ? 0 : v * 3.6);
             }
-            g_map.car(g_car.lat, g_car.lon, g_car.heading);
+            {
+        std::vector<std::string> iso3;
+        for (const Country& c : g_addr.countries()) {
+            if (iso3.size() <= static_cast<size_t>(c.index)) iso3.resize(static_cast<size_t>(c.index) + 1);
+            iso3[static_cast<size_t>(c.index)] = c.iso3;
+        }
+        g_map.countries(iso3);
+    }
+    g_map.car(g_car.lat, g_car.lon, g_car.heading);
             notify(-1, kMapMatchingPosition, "MapMatchingPositionChangedNfy", O("MapMatchingPositionChangedNfy", {{"position", car_mm_position()}}));
             notify(g_guidance_model, kManeuverProximityChanged, "ManeuverProximityChangedNfy",
                    O("ManeuverProximityChangedNfy", {{"maneuverProximity", proximity(r->route, along)}}));

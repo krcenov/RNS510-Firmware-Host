@@ -1,6 +1,7 @@
 #include "fea.h"
 
 #include <cmath>
+#include <algorithm>
 #include <cstring>
 
 #include "rns510core.h"
@@ -86,6 +87,13 @@ std::vector<Feature> FeaFile::parcel(int li, int ix, int iy) const {
         uint8_t len_att = b[p + 4];
         uint16_t len_names = static_cast<uint16_t>((b[p + 6] << 8) | b[p + 7]);
         uint32_t n_pts = be32(b + p + 8);
+        f.attr.assign(b + p + 12, b + p + 12 + std::min<size_t>(len_att, n - (p + 12)));
+        // names: [u8 language][u8 length][UTF-8 text] ...; the first one
+        if (len_names >= 2 && p + 12 + len_att + len_names <= n) {
+            const uint8_t* nm = b + p + 12 + len_att;
+            size_t len = std::min<size_t>(nm[1], len_names - 2);
+            f.name.assign(reinterpret_cast<const char*>(nm + 2), len);
+        }
         p += 12 + len_att + len_names;
         if (p + 4ull * n_pts > n) return {};
         // the delta chain: the first point absolute; wrapping int16 sums (as the unit's

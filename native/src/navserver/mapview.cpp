@@ -11,6 +11,7 @@
 #include <cmath>
 #include <fstream>
 #include <list>
+#include <regex>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -45,6 +46,8 @@ constexpr double kFarViews = 3.5;              // 2.5D: how far ahead is drawn, 
 constexpr int kFeaNewPerFrame = 96;
 constexpr float kStreetFontPx = 15.0f;          // street names
 constexpr int kMaxLabels = 24;
+constexpr int kMaxShields = 10;
+constexpr float kNumberFontPx = 14.0f;          // road numbers
 constexpr int64_t kLabelMaxScale = 20000;       // street names up to 1:20,000 (mp0: the generalised layers have no names)            // background parcels decoded per frame
 constexpr int64_t kFeaMaxParcels = 2500;       // more in one view: not drawn   // 2.5D: the map plane's tilt and the camera's field of view (degrees)
 
@@ -128,6 +131,50 @@ void read_colours(const std::string& path, Colours& c) {
     c.outline[kFerry] = c.line[kFerry];
 }
 
+// maplabel.cfg: road-number label styles per (country, route class): shape, the part of
+// the number shown (regex), text / border / background colour (palette indices).
+struct LabelStyle {
+    std::string shape, pattern;
+    int fg = 2, border = -1, bg = 0;
+};
+
+std::string trim_field(std::string t) {
+    size_t a = t.find_first_not_of(" \t\""), b = t.find_last_not_of(" \t\"\r");
+    return a == std::string::npos ? std::string() : t.substr(a, b - a + 1);
+}
+
+std::map<std::pair<std::string, int>, LabelStyle> read_label_styles(const std::string& path) {
+    std::map<std::pair<std::string, int>, LabelStyle> out;
+    std::ifstream f(path);
+    std::string line;
+    while (std::getline(f, line)) {
+        size_t k = line.find_first_not_of(" \t");
+        if (k == std::string::npos || line[k] != '"') continue;
+        // fields split at commas outside quotes
+        std::vector<std::string> v;
+        std::string cur;
+        bool quoted = false;
+        for (char c : line.substr(k)) {
+            if (c == '"') quoted = !quoted;
+            if (c == ',' && !quoted) { v.push_back(trim_field(cur)); cur.clear(); }
+            else cur += c;
+        }
+        v.push_back(trim_field(cur));
+        if (v.size() < 10) continue;
+        try {
+            LabelStyle st;
+            st.shape = v[3];
+            st.pattern = v[5];
+            st.fg = std::stoi(v[7]);
+            st.border = std::stoi(v[8]);
+            st.bg = std::stoi(v[9]);
+            out[{v[0], std::stoi(v[1])}] = st;
+        } catch (...) {
+        }
+    }
+    return out;
+}
+
 // eeuz.fea feature types: drawing order (areas bottom to top, then lines) and the map
 // configuration's colour for them (its feature names; built-in where it has none).
 struct FeaStyle {
@@ -164,6 +211,12 @@ struct FeaGeometry {
         ID2D1PathGeometry* path;
     };
     std::vector<Group> groups;
+    struct RouteLabel {
+        int flags, route_class, group, country;
+        std::string code;
+        std::vector<Pt> pts;   // candidate positions
+    };
+    std::vector<RouteLabel> labels;
     ~FeaGeometry() {
         for (auto& gr : groups) release(gr.path);
     }
@@ -200,6 +253,9 @@ struct State {
     const FeaFile* fea = nullptr;
     Colours colours;
     std::string font_file;   // the unit's font for street names
+    std::string number_font_file;   // and for road numbers (Semibold)
+    std::map<std::pair<std::string, int>, LabelStyle> label_styles;
+    std::vector<std::string> iso3;  // eeu.ctr index -> ISO 3166 alpha-3
     std::function<void(const std::string&)> log;
 };
 State g;
@@ -276,6 +332,10 @@ private:
     IDWriteTextFormat* street_format_ = nullptr;
     std::map<int64_t, std::string> names_;            // eeu.rd record -> name
     std::vector<GeometryP> frame_tiles_;              // the tiles drawn in this view (their named segments)
+    std::vector<FeaGeometryP> frame_parcels_;         // the background parcels drawn (their road numbers)
+    int frame_fea_bit_ = 0;
+    IDWriteTextFormat* number_format_ = nullptr;
+    void draw_shield(ID2D1DeviceContext* dc, const std::string& shape, D2D1_RECT_F r, D2D1_COLOR_F bg, D2D1_COLOR_F border, bool framed);
     int64_t fea_budget_ = 0;
     ID2D1BitmapRenderTarget* flat_ = nullptr;   // 2.5D: the flat map before the projection
     ID2D1DeviceContext* flat_dc_ = nullptr;
@@ -512,6 +572,12 @@ FeaGeometryP Renderer::fea_geometry(int layer, int ix, int iy, int64_t& budget) 
     const double kx = kMPerDeg * std::cos(geo->lat0 * kPi / 180), ky = kMPerDeg;
     std::map<std::tuple<int, int, int>, ID2D1GeometrySink*> sinks;
     for (const Feature& ft : feats) {
+        // road-number labels (category 16, type 195): attr = [label type, rank, 0, country];
+        // label type bits 2-4 the route class, bits 5-7 the importance group
+        if (ft.category == kFeaLabel && ft.type == 195 && ft.attr.size() >= 4 && !ft.name.empty()) {
+            geo->labels.push_back({ft.scale_flags, (ft.attr[0] >> 2) & 7, ft.attr[0] >> 5, ft.attr[3], ft.name, ft.pts});
+            continue;
+        }
         if (ft.category != kFeaPoly && ft.category != kFeaLine) continue;
         auto gk = std::make_tuple(static_cast<int>(ft.category), static_cast<int>(ft.type), static_cast<int>(ft.scale_flags));
         ID2D1GeometrySink*& sink = sinks[gk];
@@ -556,10 +622,13 @@ void Renderer::draw_features(ID2D1DeviceContext* t, const Frame& f, const D2D1::
     if (!g.fea->cells(layer, f.lon0, f.lat0, f.lon1, f.lat1, ix0, iy0, ix1, iy1)) return;
     if (static_cast<int64_t>(ix1 - ix0 + 1) * (iy1 - iy0 + 1) > kFeaMaxParcels) return;
     std::vector<FeaGeometryP> parcels;
+    frame_parcels_.clear();
+    frame_fea_bit_ = bit;
     for (int iy = iy0; iy <= iy1; ++iy)
         for (int ix = ix0; ix <= ix1; ++ix) {
             FeaGeometryP p = fea_geometry(layer, ix, iy, fea_budget_);
             if (p) parcels.push_back(p);
+            if (p) frame_parcels_.push_back(p);
         }
     auto colour = [&](const FeaStyle& st) {
         auto it = g.colours.config.find(st.config);
@@ -633,6 +702,12 @@ void Renderer::init_text() {
         IDWriteFontFile* file = nullptr;
         dwrite_->CreateFontSetBuilder(&builder);
         std::wstring wpath(g.font_file.begin(), g.font_file.end());
+        if (builder && !g.number_font_file.empty()) {
+            std::wstring w2(g.number_font_file.begin(), g.number_font_file.end());
+            IDWriteFontFile* f2 = nullptr;
+            if (SUCCEEDED(dwrite_->CreateFontFileReference(w2.c_str(), nullptr, &f2))) builder->AddFontFile(f2);
+            release(f2);
+        }
         if (builder && SUCCEEDED(dwrite_->CreateFontFileReference(wpath.c_str(), nullptr, &file)) && SUCCEEDED(builder->AddFontFile(file))) {
             IDWriteFontSet* set = nullptr;
             builder->CreateFontSet(&set);
@@ -641,10 +716,10 @@ void Renderer::init_text() {
         }
         release(file);
         release(builder);
-        if (collection && collection->GetFontFamilyCount() > 0) {
+        for (UINT32 fi = 0; collection && fi < collection->GetFontFamilyCount(); ++fi) {
             IDWriteFontFamily* fam = nullptr;
             IDWriteLocalizedStrings* names = nullptr;
-            collection->GetFontFamily(0, &fam);
+            collection->GetFontFamily(fi, &fam);
             if (fam) fam->GetFamilyNames(&names);
             if (names) {
                 UINT32 len = 0;
@@ -656,16 +731,78 @@ void Renderer::init_text() {
             }
             release(names);
             release(fam);
+            if (family.find(L"Semibold") == std::wstring::npos) break;   // the regular face
         }
     }
     HRESULT hr = dwrite_->CreateTextFormat(family.c_str(), collection, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
                                            DWRITE_FONT_STRETCH_NORMAL, kStreetFontPx, L"en-gb", &street_format_);
+    // road numbers: the Semibold face (its own family in the set), else the same family bold
+    std::wstring semibold = family + L" Semibold";
+    BOOL exists = FALSE;
+    UINT32 idx = 0;
+    if (collection) collection->FindFamilyName(semibold.c_str(), &idx, &exists);
+    dwrite_->CreateTextFormat(exists ? semibold.c_str() : family.c_str(), collection,
+                              exists ? DWRITE_FONT_WEIGHT_NORMAL : DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL,
+                              DWRITE_FONT_STRETCH_NORMAL, kNumberFontPx, L"en-gb", &number_format_);
     if (g.log) {
         std::string fam(family.begin(), family.end());
         g.log("map: street names in \"" + fam + "\" from " + (g.font_file.empty() ? std::string("the system") : g.font_file) +
               (SUCCEEDED(hr) ? "" : " (text format failed)"));
     }
     release(collection);
+}
+
+// The firmware's label palette (Labeling/Colors/Label_custom_NN, day values).
+D2D1_COLOR_F label_colour(int index) {
+    char key[64];
+    snprintf(key, sizeof key, "/Labeling/Colors/Label_custom_%02d", index < 0 ? 0 : index);
+    auto it = g.colours.config.find(key);
+    return it != g.colours.config.end() ? it->second : D2D1::ColorF(index == 2 ? 0x000000 : 0xffffff);
+}
+
+// A road-number badge in a maplabel.cfg shape (US bitmap shields as a framed rectangle).
+void Renderer::draw_shield(ID2D1DeviceContext* dc, const std::string& shape, D2D1_RECT_F r, D2D1_COLOR_F bg, D2D1_COLOR_F border, bool framed) {
+    ID2D1SolidColorBrush* fill = nullptr;
+    ID2D1SolidColorBrush* line = nullptr;
+    dc->CreateSolidColorBrush(bg, &fill);
+    dc->CreateSolidColorBrush(border, &line);
+    const float cy = (r.top + r.bottom) / 2, h2 = (r.bottom - r.top) / 2;
+    auto polygon = [&](std::initializer_list<D2D1_POINT_2F> pts) {
+        ID2D1PathGeometry* g2 = nullptr;
+        ID2D1GeometrySink* s2 = nullptr;
+        factory_->CreatePathGeometry(&g2);
+        g2->Open(&s2);
+        auto it = pts.begin();
+        s2->BeginFigure(*it, D2D1_FIGURE_BEGIN_FILLED);
+        for (++it; it != pts.end(); ++it) s2->AddLine(*it);
+        s2->EndFigure(D2D1_FIGURE_END_CLOSED);
+        s2->Close();
+        release(s2);
+        dc->FillGeometry(g2, fill);
+        if (framed) dc->DrawGeometry(g2, line, 1.5f);
+        release(g2);
+    };
+    if (shape.compare(0, 12, "rect_hexagon") == 0) {
+        float cut = h2 * 0.8f;
+        polygon({D2D1::Point2F(r.left - cut / 2, cy), D2D1::Point2F(r.left + cut / 2, r.top), D2D1::Point2F(r.right - cut / 2, r.top),
+                 D2D1::Point2F(r.right + cut / 2, cy), D2D1::Point2F(r.right - cut / 2, r.bottom), D2D1::Point2F(r.left + cut / 2, r.bottom)});
+    } else if (shape == "rect_roundframe" || shape == "style_round_half" || shape == "shield") {
+        float rad = shape == "style_round_half" ? h2 : 4.0f;
+        D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(r, rad, rad);
+        dc->FillRoundedRectangle(rr, fill);
+        if (framed) dc->DrawRoundedRectangle(rr, line, shape == "shield" ? 2.5f : 1.5f);
+    } else if (shape == "pentagon") {
+        polygon({D2D1::Point2F(r.left, r.top), D2D1::Point2F(r.right, r.top), D2D1::Point2F(r.right, r.bottom - 4),
+                 D2D1::Point2F((r.left + r.right) / 2, r.bottom + 3), D2D1::Point2F(r.left, r.bottom - 4)});
+    } else if (shape == "rhombus") {
+        float cx = (r.left + r.right) / 2;
+        polygon({D2D1::Point2F(r.left - 4, cy), D2D1::Point2F(cx, r.top - 3), D2D1::Point2F(r.right + 4, cy), D2D1::Point2F(cx, r.bottom + 3)});
+    } else {   // rect, rect_frame, bitmap
+        dc->FillRectangle(r, fill);
+        if (framed && shape != "rect") dc->DrawRectangle(r, line, 1.5f);
+    }
+    release(fill);
+    release(line);
 }
 
 const std::string& Renderer::name_of(int64_t record) {
@@ -678,11 +815,11 @@ const std::string& Renderer::name_of(int64_t record) {
 // Street names at the detailed zoom steps (mp0): one label per name, on its longest stretch in
 // view, major roads first; upright, not overlapping, black with a white halo.
 void Renderer::draw_labels(ID2D1DeviceContext* dc, const Frame& f, float x0, float y0) {
-    if (!street_format_ || f.denominator > kLabelMaxScale) return;
+    if (!street_format_) return;
     struct Cand { const std::string* name; int cls; double length; D2D1_POINT_2F at; };
     std::map<std::string, Cand> best;
     for (const GeometryP& geo : frame_tiles_)
-        for (const NamedSegment& ns : geo->named) {
+        for (const NamedSegment& ns : (f.denominator <= kLabelMaxScale ? geo->named : std::vector<NamedSegment>())) {
             const std::string& name = name_of(ns.record);
             if (name.empty()) continue;
             D2D1_POINT_2F p;
@@ -703,6 +840,68 @@ void Renderer::draw_labels(ID2D1DeviceContext* dc, const Frame& f, float x0, flo
     dc->CreateSolidColorBrush(g.colours.halo, &halo);
     std::vector<D2D1_RECT_F> placed;
     dc->SetTransform(D2D1::Matrix3x2F::Identity());
+    auto free_at = [&](const D2D1_RECT_F& r) {
+        if (r.left < x0 || r.top < y0 || r.right > x0 + f.w || r.bottom > y0 + f.h) return false;
+        for (const D2D1_RECT_F& q : placed)
+            if (!(r.right + 2 < q.left || q.right + 2 < r.left || r.bottom + 2 < q.top || q.bottom + 2 < r.top)) return false;
+        return true;
+    };
+    // road numbers: the country's style for the route class (maplabel.cfg), best route
+    // class and importance first
+    if (number_format_) {
+        struct Shield { int cls, group; const LabelStyle* st; std::string text; D2D1_POINT_2F at; };
+        std::vector<Shield> shields;
+        for (const FeaGeometryP& p : frame_parcels_)
+            for (const auto& lb : p->labels) {
+                if (!(lb.flags >> frame_fea_bit_ & 1)) continue;
+                std::string iso = lb.country >= 0 && static_cast<size_t>(lb.country) < g.iso3.size() ? g.iso3[static_cast<size_t>(lb.country)] : "";
+                auto st = g.label_styles.find({iso, lb.route_class});
+                if (st == g.label_styles.end()) {
+                    if (g.label_styles.count({iso, 0}) || g.label_styles.count({iso, 1})) continue;   // the country shows none of this class
+                    st = g.label_styles.find({"???", lb.route_class});
+                }
+                if (st == g.label_styles.end() || st->second.shape.empty()) continue;
+                std::string text = lb.code;
+                if (!st->second.pattern.empty()) {
+                    try {
+                        std::smatch m;
+                        if (std::regex_search(lb.code, m, std::regex(st->second.pattern))) text = m.str(0);
+                    } catch (...) {
+                    }
+                }
+                for (const Pt& q : lb.pts) {
+                    D2D1_POINT_2F sp;
+                    if (!f.project(f.flat(q.lon, q.lat), sp) || sp.x < 10 || sp.y < 10 || sp.x > f.w - 10 || sp.y > f.h - 10) continue;
+                    shields.push_back({lb.route_class, lb.group, &st->second, text, sp});
+                }
+            }
+        std::stable_sort(shields.begin(), shields.end(), [](const Shield& a, const Shield& b) {
+            return a.cls != b.cls ? a.cls < b.cls : a.group > b.group;
+        });
+        int shown = 0;
+        std::map<std::string, int> per_code;
+        for (const Shield& sh : shields) {
+            if (shown >= kMaxShields || per_code[sh.text] >= 2) continue;
+            std::wstring text(sh.text.begin(), sh.text.end());
+            IDWriteTextLayout* layout = nullptr;
+            dwrite_->CreateTextLayout(text.c_str(), static_cast<UINT32>(text.size()), number_format_, 200.0f, 30.0f, &layout);
+            if (!layout) continue;
+            DWRITE_TEXT_METRICS m;
+            layout->GetMetrics(&m);
+            const float half_h = 9, pad = 5;
+            D2D1_RECT_F r = D2D1::RectF(x0 + sh.at.x - m.width / 2 - pad, y0 + sh.at.y - half_h, x0 + sh.at.x + m.width / 2 + pad, y0 + sh.at.y + half_h);
+            if (free_at(r)) {
+                placed.push_back(r);
+                ++shown;
+                ++per_code[sh.text];
+                draw_shield(dc, sh.st->shape, r, label_colour(sh.st->bg), label_colour(sh.st->border), sh.st->border >= 0);
+                ink->SetColor(label_colour(sh.st->fg));
+                dc->DrawTextLayout(D2D1::Point2F(x0 + sh.at.x - m.width / 2, y0 + sh.at.y - m.height / 2), layout, ink);
+            }
+            release(layout);
+        }
+        ink->SetColor(g.colours.street_text);
+    }
     for (const Cand& c : cands) {
         if (static_cast<int>(placed.size()) >= kMaxLabels) break;
         int n = MultiByteToWideChar(CP_UTF8, 0, c.name->c_str(), -1, nullptr, 0);
@@ -868,9 +1067,22 @@ void MapLayer::start(RoadNet* net, const FeaFile* fea, const std::string& map_co
         if (k != std::string::npos) {
             std::string font = map_config.substr(0, k) + "tffs0\\lib\\sys\\fonts\\VWThesisSansCaps.ttf";
             if (GetFileAttributesA(font.c_str()) != INVALID_FILE_ATTRIBUTES) g.font_file = font;
+            std::string semi = map_config.substr(0, k) + "tffs0\\lib\\sys\\fonts\\VWThesisSansSemiboldCaps.ttf";
+            if (GetFileAttributesA(semi.c_str()) != INVALID_FILE_ATTRIBUTES) g.number_font_file = semi;
+        }
+        // the label styles beside it
+        size_t slash = map_config.find_last_of("\\/");
+        if (slash != std::string::npos) {
+            g.label_styles = read_label_styles(map_config.substr(0, slash + 1) + "maplabel.cfg");
+            if (g.log) g.log("map: " + std::to_string(g.label_styles.size()) + " road-number label styles (maplabel.cfg)");
         }
     }
     std::thread([] { Renderer().run(); }).detach();
+}
+
+void MapLayer::countries(std::vector<std::string> iso3_by_index) {
+    std::lock_guard<std::mutex> lock(g.m);
+    g.iso3 = std::move(iso3_by_index);
 }
 
 void MapLayer::view(int32_t handle, const std::function<void(ViewState&)>& change) {
