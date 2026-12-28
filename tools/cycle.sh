@@ -7,7 +7,8 @@
 #   cycle.sh <boot name> [extra seconds after nav start-up] [FWTRACE prefixes]
 # The extra wait defaults to 0: pass it when a check needs what loads after start-up
 # (the map view, POIs, house numbers).
-# The map disc (folder or ISO): RNS510_DISC, e.g. set in tools/local.sh (not in git).
+# The map disc (folder or ISO): RNS510_DISC, e.g. set in tools/local.sh (not in git); an
+# older firmware's HMI image for the mixer files: RNS510_MMX_FRG (see tools/mmx_config.py).
 H=$(cd "$(dirname "$0")/.." && pwd)
 [ -f "$H/tools/local.sh" ] && . "$H/tools/local.sh"
 : "${RNS510_DISC:?set RNS510_DISC to the map disc folder or ISO (e.g. in tools/local.sh)}"
@@ -27,6 +28,11 @@ python "$H/native/build.py" 2>&1 | grep -i " error\|error C"
 (cd "$H/fwstub" && sh build.sh 2>&1 | grep -i "error") 
 python "$H/native/tools/navproto_gen.py" "$H/firmware_re/decompiled" navproto.txt >/dev/null
 python "$H/tools/aha_controls.py" "$H/firmware_re/decompiled" tffs0/data/AHA_controls.csv >/dev/null
+# the multimedia layer's mixer and scheduler files, from an older firmware's HMI image
+# (RNS510_MMX_FRG, e.g. in tools/local.sh), once
+if [ ! -f tffs0/data/vdo.mmx.mix.xml ] && [ -n "$RNS510_MMX_FRG" ]; then
+  python "$H/tools/mmx_config.py" "$RNS510_MMX_FRG" tffs0/data
+fi
 rm -f navserver.log
 "$H/native/bin/navserver.exe" "$(cygpath -w $S/navserver.log)" "$(cygpath -w $S/navproto.txt)" \
   "$(cygpath -w "$RNS510_DISC")" --map-config "$(cygpath -w $S/tffs0/data/map/mapconfig_day.xml)" </dev/null >/dev/null 2>&1 &
