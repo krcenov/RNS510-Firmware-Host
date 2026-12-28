@@ -82,6 +82,8 @@ public class Agent implements ClassFileTransformer {
             // the screen rules (vdo/rns/ui/*Rules, no stack map frames): calls on control handlers
             // made null-safe -- see visitMethodInsn
             final boolean rules = name.startsWith("vdo/rns/ui/") && name.endsWith("Rules") && version < 50;
+            // font metrics in the unit's fonts -- see visitMethodInsn
+            final boolean fonts = !name.startsWith("vdo/awt/") && seesUnitFonts(loader);
             boolean[] changed = {false};
             ClassWriter cw = new ClassWriter(0);
             // PersonalJava classes that are under another name in today's Java
@@ -121,6 +123,7 @@ public class Agent implements ClassFileTransformer {
                     final boolean isStatic = (acc & Opcodes.ACC_STATIC) != 0;
                     return new MethodVisitor(Opcodes.ASM9, mv) {
                         boolean screenCalls;   // a getLocationOnScreen() call rewritten (more stack)
+                        boolean fontCalls;     // a getFontMetrics() call rewritten
                         @Override
                         public void visitCode() {
                             super.visitCode();
@@ -159,7 +162,7 @@ public class Agent implements ClassFileTransformer {
 
                         @Override
                         public void visitMaxs(int st, int loc) {
-                            int more = (rules ? 2 : 0) + (screenCalls ? 5 : 0);
+                            int more = (rules ? 2 : 0) + (screenCalls ? 5 : 0) + (fontCalls ? 1 : 0);
                             super.visitMaxs(Math.max(trace ? 6 : 0, st + more), loc);
                         }
 
@@ -230,6 +233,27 @@ public class Agent implements ClassFileTransformer {
                                 super.visitLabel(done);
                                 return;
                             }
+                            // Text width: the firmware lays out labels (BreakMode: what fits, where "..."
+                            // goes) with AWT font metrics of its fonts, which Java doesn't have
+                            // (vwthesissanssemibold...) and measures in a stand-in font; the text is
+                            // drawn in the unit's TrueType font (GraphicString). Labels were cut short
+                            // ("Extr...") or ran over their buttons ("Navigation"). The metrics are taken
+                            // of the unit's font.
+                            if (fonts && n.equals("getFontMetrics") && (op == Opcodes.INVOKEVIRTUAL || op == Opcodes.INVOKEINTERFACE)) {
+                                if (d.equals("(Ljava/awt/Font;)Ljava/awt/FontMetrics;")) {
+                                    changed[0] = true;
+                                    super.visitMethodInsn(Opcodes.INVOKESTATIC, "vdo/awt/GraphicString", "unitFont",
+                                                          "(Ljava/awt/Font;)Ljava/awt/Font;", false);
+                                } else if (d.equals("()Ljava/awt/FontMetrics;") && owner.equals("java/awt/Graphics")) {
+                                    changed[0] = true;
+                                    fontCalls = true;
+                                    super.visitInsn(Opcodes.DUP);
+                                    super.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/awt/Graphics", "getFont", "()Ljava/awt/Font;", false);
+                                    super.visitMethodInsn(Opcodes.INVOKESTATIC, "vdo/awt/GraphicString", "unitFont",
+                                                          "(Ljava/awt/Font;)Ljava/awt/Font;", false);
+                                    d = "(Ljava/awt/Font;)Ljava/awt/FontMetrics;";
+                                }
+                            }
                             // Screen positions: on the unit the HMI's window is the display, so a component's
                             // location on screen is its place in the HMI. Here that window sits inside the
                             // bezel somewhere on the desktop; the map's Extras menu (a drop-down laid out
@@ -288,6 +312,18 @@ public class Agent implements ClassFileTransformer {
         }
         mv.visitMethodInsn(Opcodes.INVOKESTATIC, b[0], "valueOf", b[1], false);
     }
+    /** Whether classes of this loader see vdo.awt.GraphicString (the unit's fonts): looked up
+     *  as a resource, not loaded -- a class loaded during a transform is not transformed, so
+     *  it would be the original, without unitFont(). */
+    static final Map<ClassLoader, Boolean> UNIT_FONTS = java.util.Collections.synchronizedMap(new WeakHashMap<>());
+    static boolean seesUnitFonts(ClassLoader loader) {
+        if (loader == null) return false;
+        return UNIT_FONTS.computeIfAbsent(loader, l -> {
+            try { return l.getResource("vdo/awt/GraphicString.class") != null; }
+            catch (Throwable t) { return false; }
+        });
+    }
+
     static synchronized void note(String key, String rule) {
         if (log == null) {
             try { log = new PrintStream(new FileOutputStream(System.getProperty("fwstub.logfile", "fwstub.log"), true), true); }

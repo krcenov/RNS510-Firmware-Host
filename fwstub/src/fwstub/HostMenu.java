@@ -28,6 +28,7 @@ import java.util.concurrent.Executors;
  *   daynight    Day | Night                             (/system/settings DayNight)
  *   distance    km | miles                              (/system/settings DistanceUnit)
  *   temperature C | F                                   (/system/settings TemperatureUnit)
+ *   language    de | en-gb | fr | ...                   (/system/settings Language)
  */
 final class HostMenu {
     private HostMenu() {}
@@ -42,6 +43,15 @@ final class HostMenu {
         {"VW Sport", "sport", "1", "1"},
         {"VW Touareg", "touareg", "1", "2"},
         {"Skoda", "skoda", "3", "0"},
+    };
+
+    /** The languages the firmware carries texts for (resources/VWModelTarget/<LCID>.bin,
+     *  LabelManager's code -> LCID table): menu label, code. Unset, the firmware uses German. */
+    static final String[][] LANGUAGES = {
+        {"Deutsch", "de"}, {"English", "en-gb"}, {"Fran\u00e7ais", "fr"}, {"Italiano", "it"},
+        {"Espa\u00f1ol", "es"}, {"Portugu\u00eas", "pt"}, {"Nederlands", "nl"}, {"Svenska", "sv"},
+        {"Norsk", "no"}, {"Polski", "pl"}, {"\u010ce\u0161tina", "cs"}, {"T\u00fcrk\u00e7e", "tr"},
+        {"\u0420\u0443\u0441\u0441\u043a\u0438\u0439", "ru"},
     };
 
     /** Registry changes go out on one thread of their own: the firmware's listeners run in the
@@ -80,6 +90,33 @@ final class HostMenu {
         applyString("/system/settings", "DayNight", SETTINGS.getProperty("daynight"));
         applyString("system/settings", "DistanceUnit", SETTINGS.getProperty("distance"));
         applyString("system/settings", "TemperatureUnit", SETTINGS.getProperty("temperature"));
+        String language = SETTINGS.getProperty("language");
+        if (language != null) applyLanguage(language);
+    }
+
+    /** The HMI's language: the registry value, which LabelManager reads at run-up; then its
+     *  label table loaded again and the screen repainted, for a change while running (the
+     *  registry listener of ResourceRepository handles day / night and skins, not the language). */
+    static void applyLanguage(String code) {
+        applyString("/system/settings", "Language", code);
+        try {
+            Class<?> rr = Class.forName("vdo.uis.rsm.ResourceRepository", true, Host.firmware);
+            Object repo = rr.getMethod("getInstance").invoke(null);
+            rr.getMethod("initializeLanguageOnRunUp").invoke(repo);
+            java.awt.EventQueue.invokeLater(() -> {
+                for (java.awt.Window w : java.awt.Window.getWindows()) repaintAll(w);
+            });
+            Agent.note("host: language", code);
+        } catch (Throwable t) {
+            Throwable c = t instanceof java.lang.reflect.InvocationTargetException ? t.getCause() : t;
+            Agent.note("host: language " + code, "failed: " + c);
+        }
+    }
+
+    static void repaintAll(java.awt.Component c) {
+        c.repaint();
+        if (c instanceof java.awt.Container)
+            for (java.awt.Component k : ((java.awt.Container) c).getComponents()) repaintAll(k);
     }
 
     static void applySkin(String value) {
@@ -113,6 +150,11 @@ final class HostMenu {
         for (String[] s : SKINS)
             skins.add(choice(skin, skins, s[0], "skin", s[1], () -> applySkin(s[1])));
         coding.add(skin);
+        Menu language = new Menu("Language");
+        List<CheckboxMenuItem> languages = new ArrayList<>();
+        for (String[] l : LANGUAGES)
+            languages.add(choice(language, languages, l[0], "language", l[1], () -> applyLanguage(l[1])));
+        coding.add(language);
         bar.add(coding);
 
         Menu car = new Menu("Car");

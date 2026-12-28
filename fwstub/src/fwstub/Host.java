@@ -339,6 +339,21 @@ public class Host implements Function<Object[], Object> {
            .append(c.isVisible() ? "" : " hidden");
         String n = c.getName();
         if (n != null) out.append(" name=").append(n);
+        for (String m : new String[]{"getText", "getLabel"}) {
+            try {
+                Object t = c.getClass().getMethod(m).invoke(c);
+                if (t instanceof String && !((String) t).isEmpty()) {
+                    StringBuilder e = new StringBuilder();
+                    for (char ch : ((String) t).toCharArray())
+                        e.append(ch >= 32 && ch < 127 ? String.valueOf(ch) : String.format("\\u%04x", (int) ch));
+                    out.append(" text=\"").append(e).append('"');
+                    break;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        java.awt.Font f = c.getFont();
+        if (f != null && !(c instanceof java.awt.Window)) out.append(" font=").append(f.getName()).append('/').append(f.getStyle()).append('/').append(f.getSize());
         out.append('\n');
         if (c instanceof java.awt.Container && depth < 40)
             for (java.awt.Component k : ((java.awt.Container) c).getComponents()) dumpComponent(k, depth + 1, out);

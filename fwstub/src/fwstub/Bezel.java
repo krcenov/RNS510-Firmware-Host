@@ -14,9 +14,10 @@ import java.util.Map;
  * photo's glass. The photo's buttons send the unit's hard-key events and its knobs the
  * rotary events (click: press; mouse wheel: turn).
  *
- * All boxes are in the photo's own pixels (1535 x 819). The photo is scaled so the glass
- * is 480 pixels high; the glass is wider than the unit's 800x480 screen, so the screen
- * sits centred in it on black.
+ * All boxes are in the photo's own pixels (1535 x 819). The photo is scaled so its glass
+ * is exactly the unit's 800x480 screen: the glass in the photo is wider (965 x 530, 1.82 : 1
+ * against the screen's 1.67 : 1), so it is scaled less across than down. The screen stays
+ * pixel for pixel, and fills the glass.
  */
 final class Bezel {
     private Bezel() {}
@@ -46,14 +47,14 @@ final class Bezel {
 
     static Rectangle box(int x0, int y0, int x1, int y1) { return new Rectangle(x0, y0, x1 - x0, y1 - y0); }
 
-    static double scale = (double) SCREEN_H / GLASS.height;
+    static double scaleX = (double) SCREEN_W / GLASS.width, scaleY = (double) SCREEN_H / GLASS.height;
     static volatile Component front;   // the photo, once shown
 
     /** A scripted click on the photo (photo pixels), held `ms`; or `wheel` steps there. */
     static void click(int x, int y, long ms, int wheel) {
         Component c = front;
         if (c == null) { Agent.note("host: bezel", "not shown yet"); return; }
-        int vx = (int) Math.round(x * scale), vy = (int) Math.round(y * scale);
+        int vx = (int) Math.round(x * scaleX), vy = (int) Math.round(y * scaleY);
         EventQueue q = Toolkit.getDefaultToolkit().getSystemEventQueue();
         long now = System.currentTimeMillis();
         if (wheel != 0) {
@@ -96,7 +97,7 @@ final class Bezel {
         // the screen window's owner frame (the firmware's own, never shown) holds the photo:
         // owned windows stay above their owner and move to the front with it
         Frame frame = screen.getOwner() instanceof Frame ? (Frame) screen.getOwner() : new Frame();
-        int w = (int) Math.round(PHOTO_W * scale), h = (int) Math.round(PHOTO_H * scale);
+        int w = (int) Math.round(PHOTO_W * scaleX), h = (int) Math.round(PHOTO_H * scaleY);
         Image scaled = photo.getScaledInstance(w, h, Image.SCALE_SMOOTH);
         Canvas front = new Canvas() {
             @Override public void paint(Graphics g) {
@@ -144,8 +145,9 @@ final class Bezel {
     }
 
     static Rectangle toView(Rectangle r) {
-        return new Rectangle((int) Math.round(r.x * scale), (int) Math.round(r.y * scale),
-                             (int) Math.round(r.width * scale), (int) Math.round(r.height * scale));
+        int x0 = (int) Math.round(r.x * scaleX), y0 = (int) Math.round(r.y * scaleY);
+        return new Rectangle(x0, y0, (int) Math.round((r.x + r.width) * scaleX) - x0,
+                             (int) Math.round((r.y + r.height) * scaleY) - y0);
     }
 
     /** Clicks, holds and the mouse wheel on the photo. */
@@ -158,7 +160,7 @@ final class Bezel {
         Input(Component front) { this.front = front; }
 
         static Point photo(MouseEvent e) {
-            return new Point((int) Math.round(e.getX() / scale), (int) Math.round(e.getY() / scale));
+            return new Point((int) Math.round(e.getX() / scaleX), (int) Math.round(e.getY() / scaleY));
         }
 
         static String keyAt(Point p) {

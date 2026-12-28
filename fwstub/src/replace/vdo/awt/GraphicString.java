@@ -33,8 +33,11 @@ public class GraphicString {
         font = unitFont(f);
     }
 
-    /** The unit's font for a firmware font (its TrueType file by font.properties). */
-    static synchronized Font unitFont(Font f) {
+    /** The unit's font for a firmware font (its TrueType file by font.properties). The agent
+     *  also sends the firmware's font metrics through here, so text is measured in the font
+     *  it is drawn in. */
+    public static synchronized Font unitFont(Font f) {
+        if (f == null) return null;
         String key = f.getName().toLowerCase() + "/" + f.getStyle() + "/" + f.getSize2D();
         Font hit = SIZED.get(key);
         if (hit != null) return hit;
