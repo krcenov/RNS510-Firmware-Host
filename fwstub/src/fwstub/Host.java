@@ -319,6 +319,31 @@ public class Host implements Function<Object[], Object> {
         }
     }
 
+    /** A key-file line "ui-dump": every window's component tree (class, bounds in its parent,
+     *  visible), written to ui-dump.txt on the sandbox drive. */
+    static void uiDump() {
+        StringBuilder out = new StringBuilder();
+        for (java.awt.Window w : java.awt.Window.getWindows()) dumpComponent(w, 0, out);
+        try {
+            java.nio.file.Files.write(java.nio.file.Paths.get("/ui-dump.txt"), out.toString().getBytes("UTF-8"));
+            Agent.note("host: ui-dump", out.length() + " characters to ui-dump.txt");
+        } catch (Throwable t) {
+            Agent.note("host: ui-dump", "failed: " + t);
+        }
+    }
+
+    static void dumpComponent(java.awt.Component c, int depth, StringBuilder out) {
+        java.awt.Rectangle r = c.getBounds();
+        out.append("  ".repeat(depth)).append(c.getClass().getName()).append(' ')
+           .append(r.x).append(',').append(r.y).append(' ').append(r.width).append('x').append(r.height)
+           .append(c.isVisible() ? "" : " hidden");
+        String n = c.getName();
+        if (n != null) out.append(" name=").append(n);
+        out.append('\n');
+        if (c instanceof java.awt.Container && depth < 40)
+            for (java.awt.Component k : ((java.awt.Container) c).getComponents()) dumpComponent(k, depth + 1, out);
+    }
+
     /** A key-file line "registry-dump <path>": the system registry below path (keys, values,
      *  children), written to registry-dump.txt on the sandbox drive. */
     static void registryDump(String path) {
@@ -386,6 +411,7 @@ public class Host implements Function<Object[], Object> {
                     for (String k : lines) {
                         if (k.isBlank()) continue;
                         if (k.startsWith("registry-dump ")) registryDump(k.trim().substring(14).trim());
+                        else if (k.trim().equals("ui-dump")) uiDump();
                         else if (k.startsWith("registry-remove ")) registryRemove(k.trim().split("\\s+", 3));
                         else if (k.startsWith("registry ") || k.startsWith("registry-int ")) registry(k.trim().split("\\s+", 4));
                         else hardKey(k.trim());
@@ -514,12 +540,28 @@ public class Host implements Function<Object[], Object> {
         }
     }
 
+    /** Bridge key of the firmware's getLocationOnScreen() calls (rewritten by the agent). */
+    static final String SCREEN_LOCATION = "fwstub.locationOnScreen";
+
+    /** A component's location in its window: on the unit the HMI's window is the display. */
+    static java.awt.Point screenLocation(java.awt.Component c) {
+        if (!c.isShowing()) return c.getLocationOnScreen();   // the same exception as on the unit
+        java.awt.Point p = new java.awt.Point();
+        for (java.awt.Component k = c; k != null && !(k instanceof java.awt.Window); k = k.getParent()) {
+            p.x += k.getX();
+            p.y += k.getY();
+        }
+        return p;
+    }
+
     @Override
     public Object apply(Object[] a) {
         String key = (String) a[0];
         Object self = a[1];
         if (firmware == null && self != null) firmware = self.getClass().getClassLoader();
         switch (key) {
+            case SCREEN_LOCATION:
+                return screenLocation((java.awt.Component) a[1]);
             case "vdo.pwr.wrp.PowerWrapperImpl.getPwrMsg()I":
                 return take(PWR);
             case "vdo.pwr.wrp.PowerWrapperImpl.getStatesFromNative()[[Ljava/lang/String;":

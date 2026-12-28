@@ -5,7 +5,7 @@
 set -e
 cd "$(dirname "$0")"
 rm -rf out out_replace && mkdir -p out out_replace
-X="--add-exports java.base/jdk.internal.org.objectweb.asm=ALL-UNNAMED --add-exports java.base/jdk.internal.org.objectweb.asm.commons=ALL-UNNAMED"
+X="--add-exports java.base/jdk.internal.org.objectweb.asm=ALL-UNNAMED --add-exports java.base/jdk.internal.org.objectweb.asm.commons=ALL-UNNAMED --add-exports java.base/jdk.internal.org.objectweb.asm.tree=ALL-UNNAMED"
 javac $X -nowarn -cp ../firmware_re/classes -d out src/fwstub/*.java src/vdo/awt/*.java
 javac -nowarn -d out_replace $(find src/replace -name '*.java')
 (cd out_replace && find . -name '*.class') | while read c; do

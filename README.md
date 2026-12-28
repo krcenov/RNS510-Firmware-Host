@@ -34,39 +34,56 @@ Not yet:
 
 - Street names and points of interest on the map, intersections, alternative routes,
   traffic messages.
-- A setup tool that builds the sandbox from `A_HDD.FRG`. It was set up by hand so far.
 
 ---
 
 ## What you need
 
-- **The head unit's firmware**: its HMI archive `A_HDD.FRG` (firmware 6276) and the
-  unit's file system it unpacks into, extracted into `firmware_re/sandbox/` (the unit's
-  root: `tffs0/`). The firmware's classes, extracted to `firmware_re/classes/`, are
-  needed to build the agent.
-- **A map disc** (folder or ISO), e.g. `CD_8555.ISO`, "EU East V17".
-- Windows with Java 21, Visual Studio 2022 C++ build tools, CMake (Ninja optional),
-  Python 3 and Git Bash.
+- **A firmware update disc** (ISO, Nero `.nrg` or its folder), e.g. firmware 6276, or just
+  its HMI image `APPS/SILVER_1/RNSMIDEC/PROG/A_HDD.FRG`. Optionally an older firmware
+  disc (900 to 2680) for the sound mixer files, which later firmware doesn't carry.
+- **A map disc** (ISO or folder), e.g. `CD_8555.ISO`, "EU East V17".
+- Windows 10 or later. `rns510host.exe` carries everything else (a trimmed Java runtime
+  included).
 
-`firmware_re/` is git-ignored; nothing from the firmware is ever committed.
+Nothing from the firmware or the map disc is ever committed; `firmware_re/` is git-ignored.
 
 ---
 
-## Building and running
+## Running
 
-    python native/build.py          # rns510core.dll and navserver.exe into native/bin
-    sh fwstub/build.sh              # the Java agent, into the sandbox
+Start `rns510host.exe` and choose the firmware disc and the map disc (it remembers them;
+`--choose` asks again), or name them:
 
-The sandbox is reached as drive `R:` (the unit's root):
+    rns510host --firmware 6276_original_update.iso --maps CD_8555.ISO [--mixer 268x.nrg]
 
-    subst R: <this folder>\firmware_re\sandbox
+On the first start it unpacks its own files to `%LOCALAPPDATA%\RNS510FirmwareHost\app`
+and writes the unit's flash for that firmware from the disc's `A_HDD.FRG` to
+`%LOCALAPPDATA%\RNS510FirmwareHost\firmware\<id>`; the firmware keeps its settings
+there. Each start maps that folder to a free drive letter (the unit's root), writes the
+protocol table from the firmware's own jars, starts navserver on the map disc and then
+the firmware. Closing the firmware's window ends it all. Other options: `--sandbox
+<folder>`, `--log <file>`, `--no-dialogs`, `--java <java.exe>`.
 
-Set the map disc in `tools/local.sh` (git-ignored):
+---
+
+## Building
+
+Needs Java 21 (JDK, with `jlink`), Visual Studio 2022 C++ build tools, CMake (Ninja
+optional), Python 3 and Git Bash, and the firmware's classes extracted to
+`firmware_re/classes/` (the agent is compiled against them).
+
+    sh fwstub/build.sh              # the Java agent
+    python native/package.py        # native/bin/rns510host.exe (core, navserver, launcher, runtime, agent)
+
+For development, set the discs in `tools/local.sh` (git-ignored):
 
     export RNS510_DISC=/c/path/to/CD_8555.ISO
+    RNS510_FIRMWARE=/c/path/to/6276_original_update.iso
+    RNS510_MIXER=/c/path/to/268x.nrg
 
-One run (stops the previous one, builds, starts the engine and the firmware, takes a
-screenshot to `firmware_re/sandbox/screen.png`):
+One run (stops the previous one, builds, boots with `rns510host.exe` into
+`firmware_re/sandbox`, takes a screenshot to `firmware_re/sandbox/screen.png`):
 
     sh tools/cycle.sh boot1 15
 
@@ -86,9 +103,11 @@ Click the firmware's window to touch the screen, or script taps:
 - `native/src/navserver/` is the navigation engine stand-in. The firmware's client
   talks to it over TCP on 127.0.0.1, one port per service, in the firmware's own binary
   message format.
-- `native/tools/navproto_gen.py` writes the protocol table from your decompiled
-  firmware: every request and its response, and every type's and message's field
-  layout. navserver encodes and decodes with it.
+- `fwstub.Setup` writes the protocol table from the firmware's class files: every
+  request and its response, and every type's and message's field layout. navserver
+  encodes and decodes with it. It also writes the AHA control list the screens need.
+- `native/src/launcher/` is `rns510host.exe`: it reads the firmware disc's HMI image
+  (`A_HDD.FRG`, its file system) and boots the rest.
 - `native/src/` also holds the C++ map core (tiles, router, name search, SQLite read
   in place), which comes from RNS510 Map Viewer.
 
@@ -96,12 +115,12 @@ Click the firmware's window to touch the screen, or script taps:
 
 ## Repo layout
 
-- `native/` — the C++ map core and `navserver/`, with CMake and `build.py`.
-- `native/tools/navproto_gen.py` — the protocol table generator.
+- `native/` — the C++ map core, `navserver/` and `launcher/`, with CMake, `build.py` and
+  `package.py` (the single exe).
 - `fwstub/` — the Java agent: native stand-ins, the sandbox policy, Java 2D drawing,
   and replacement bodies for classes that drew through WindML.
-- `sandbox/` — this project's files for the sandbox (`run.cmd`, the security policy,
-  the native stub rules, the engine log settings); `tools/cycle.sh` copies them in.
+- `sandbox/` — this project's files for the sandbox (the security policy, the native stub
+  rules, the engine log settings); the launcher copies them in at each start.
 - `tools/` — the run, tap and screenshot scripts, and `batch_decompile.py` (decompiles
   the extracted classes with Vineflower, package by package).
 

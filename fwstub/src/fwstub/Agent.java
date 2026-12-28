@@ -120,6 +120,7 @@ public class Agent implements ClassFileTransformer {
                     if (trace) changed[0] = true;
                     final boolean isStatic = (acc & Opcodes.ACC_STATIC) != 0;
                     return new MethodVisitor(Opcodes.ASM9, mv) {
+                        boolean screenCalls;   // a getLocationOnScreen() call rewritten (more stack)
                         @Override
                         public void visitCode() {
                             super.visitCode();
@@ -157,7 +158,10 @@ public class Agent implements ClassFileTransformer {
                         }
 
                         @Override
-                        public void visitMaxs(int st, int loc) { super.visitMaxs(Math.max(st, trace ? 6 : rules ? st + 2 : st), loc); }
+                        public void visitMaxs(int st, int loc) {
+                            int more = (rules ? 2 : 0) + (screenCalls ? 5 : 0);
+                            super.visitMaxs(Math.max(trace ? 6 : 0, st + more), loc);
+                        }
 
                         @Override
                         public void visitLdcInsn(Object v) {
@@ -224,6 +228,36 @@ public class Agent implements ClassFileTransformer {
                                 if (a.length == 1) super.visitInsn(Opcodes.SWAP);        // back: handler, argument
                                 super.visitMethodInsn(op, owner, n, d, itf);
                                 super.visitLabel(done);
+                                return;
+                            }
+                            // Screen positions: on the unit the HMI's window is the display, so a component's
+                            // location on screen is its place in the HMI. Here that window sits inside the
+                            // bezel somewhere on the desktop; the map's Extras menu (a drop-down laid out
+                            // from its button's location on screen) opened half off the screen. The call
+                            // goes to the host (Host.apply), which gives the place in the component's window.
+                            if (op == Opcodes.INVOKEVIRTUAL && n.equals("getLocationOnScreen") && d.equals("()Ljava/awt/Point;")
+                                && !name.startsWith("fwstub/")) {
+                                changed[0] = true;
+                                screenCalls = true;
+                                // stack: component -> Function, Object[]{key, component} -> Point
+                                super.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/System", "getProperties", "()Ljava/util/Properties;", false);
+                                super.visitLdcInsn("fwhost.bridge");
+                                super.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/util/Properties", "get", "(Ljava/lang/Object;)Ljava/lang/Object;", false);
+                                super.visitTypeInsn(Opcodes.CHECKCAST, "java/util/function/Function");
+                                super.visitInsn(Opcodes.SWAP);                            // Function, component
+                                super.visitInsn(Opcodes.ICONST_2);
+                                super.visitTypeInsn(Opcodes.ANEWARRAY, "java/lang/Object");
+                                super.visitInsn(Opcodes.DUP_X1);                          // F, arr, c, arr
+                                super.visitInsn(Opcodes.SWAP);                            // F, arr, arr, c
+                                super.visitInsn(Opcodes.ICONST_1);
+                                super.visitInsn(Opcodes.SWAP);                            // F, arr, arr, 1, c
+                                super.visitInsn(Opcodes.AASTORE);
+                                super.visitInsn(Opcodes.DUP);
+                                super.visitInsn(Opcodes.ICONST_0);
+                                super.visitLdcInsn(Host.SCREEN_LOCATION);
+                                super.visitInsn(Opcodes.AASTORE);
+                                super.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/function/Function", "apply", "(Ljava/lang/Object;)Ljava/lang/Object;", true);
+                                super.visitTypeInsn(Opcodes.CHECKCAST, "java/awt/Point");
                                 return;
                             }
                             super.visitMethodInsn(op, owner, n, d, itf);

@@ -1,8 +1,8 @@
 // Copyright (c) 2026 Kristiyan (krcenov) - RNS510 Firmware Host, https://github.com/krcenov/RNS510-Firmware-Host
 // Licensed under the PolyForm Noncommercial License 1.0.0 (see LICENSE).
-// The map disc for the engine stand-in: an extracted disc folder or the
-// disc's ISO image (ISO 9660 side; every file on this disc family is one
-// contiguous extent). Files are memory-mapped, never copied.
+// A disc for the engine stand-in and the launcher: an extracted disc folder or
+// the disc's image (ISO 9660 side, as .iso or Nero .nrg; every file on these
+// discs is one contiguous extent). Files are memory-mapped, never copied.
 #pragma once
 #include <cstdint>
 #include <map>
@@ -24,8 +24,9 @@ class Disc {
 public:
     Disc();
     ~Disc();
-    // `path`: the disc folder (holding files.cfg) or the .ISO image.
-    bool open(const std::string& path, std::string& error);
+    // `path`: the disc folder or image; `marker`: a file the disc must hold
+    // (files.cfg on a map disc), or null.
+    bool open(const std::string& path, std::string& error, const char* marker = "files.cfg");
     // A file by its disc path, e.g. "db/eeu.ctr" (case-insensitive); empty if absent.
     Bytes file(const std::string& disc_path);
     const std::string& path() const { return path_; }
@@ -38,6 +39,7 @@ private:
 
     std::string path_;
     bool iso_ = false;
+    uint64_t base_ = 0;                                      // the ISO data's offset in the image
     std::unique_ptr<Mapping> image_;                         // the whole ISO
     std::map<std::string, std::unique_ptr<Mapping>> files_;  // folder: per file
     std::mutex mutex_;

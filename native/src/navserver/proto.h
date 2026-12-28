@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Kristiyan (krcenov) - RNS510 Firmware Host, https://github.com/krcenov/RNS510-Firmware-Host
 // Licensed under the PolyForm Noncommercial License 1.0.0 (see LICENSE).
 // The navigation API's wire format, driven by the protocol table that
-// native/tools/navproto_gen.py writes from the user's firmware: every type's
+// fwstub.Setup writes from the user's firmware jars: every type's
 // and message's fields in the order the client decodes them. Values are
 // trees (Value); encode() / decode() walk a type's layout, so a reply names
 // only the fields it sets -- the rest go out as zero, empty or null.

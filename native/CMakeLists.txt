@@ -8,6 +8,8 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()
+# the C runtime linked in, so the programs run without the Visual C++ redistributable
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded")
 
 add_library(rns510core SHARED src/rns510core.cpp src/rns510db.cpp src/rns510route.cpp src/rns510inflate.cpp src/rns510tiles.cpp
   third_party/sqlite/sqlite3.c
@@ -45,4 +47,16 @@ if(MSVC)
 endif()
 if(WIN32)
   target_link_libraries(navserver PRIVATE ws2_32 d2d1 dwrite windowscodecs ole32)
+endif()
+
+# the launcher (rns510host.exe): firmware disc + map disc -> sandbox, navserver, the firmware
+if(WIN32)
+  add_executable(rns510host WIN32 src/launcher/launcher.cpp src/launcher/frg.cpp src/navserver/disc.cpp
+    third_party/zlib/adler32.c third_party/zlib/crc32.c third_party/zlib/inffast.c
+    third_party/zlib/inflate.c third_party/zlib/inftrees.c third_party/zlib/zutil.c)
+  target_include_directories(rns510host PRIVATE src third_party/zlib)
+  target_link_libraries(rns510host PRIVATE comdlg32 shell32 ole32)
+  if(MSVC)
+    target_compile_options(rns510host PRIVATE /O2 /utf-8 $<$<COMPILE_LANGUAGE:CXX>:/W3 /EHsc>)
+  endif()
 endif()

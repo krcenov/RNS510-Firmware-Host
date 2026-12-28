@@ -11,7 +11,7 @@
 // accepted, int32 interface / functional / correction version); the interface
 // version must equal the client's port type's.
 //
-// Requests are decoded with the protocol table (native/tools/navproto_gen.py,
+// Requests are decoded with the protocol table (fwstub.Setup,
 // written from the user's firmware) and answered by the handlers below with
 // data from the map disc; any other request gets its response with zero /
 // empty / null fields (and new handles for object references).
@@ -1770,7 +1770,7 @@ int main(int argc, char** argv) {
     if (f) g_log = f;
     std::string error;
     if (!g_proto.load(argv[2], error)) {
-        logf("protocol table: %s (native/tools/navproto_gen.py writes it)\n", error.c_str());
+        logf("protocol table: %s (fwstub.Setup writes it)\n", error.c_str());
         return 1;
     }
     if (!g_disc.open(argv[3], error) || !g_addr.load(g_disc, error) || !g_net.open(g_disc, g_addr, error)) {

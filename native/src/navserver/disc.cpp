@@ -63,9 +63,12 @@ uint32_t le32(const uint8_t* p) {
 Disc::Disc() = default;
 Disc::~Disc() = default;
 
-bool Disc::open(const std::string& path, std::string& error) {
+bool Disc::open(const std::string& path, std::string& error, const char* marker) {
     path_ = path;
-    DWORD attr = GetFileAttributesA(path.c_str());
+    int wn = MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, nullptr, 0);
+    std::wstring wpath(static_cast<size_t>(wn), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, &wpath[0], wn);
+    DWORD attr = GetFileAttributesW(wpath.c_str());
     if (attr == INVALID_FILE_ATTRIBUTES) {
         error = "no disc at " + path;
         return false;
@@ -73,14 +76,20 @@ bool Disc::open(const std::string& path, std::string& error) {
     iso_ = !(attr & FILE_ATTRIBUTE_DIRECTORY);
     if (iso_) {
         image_.reset(new Mapping);
-        if (!image_->open(path) || image_->size() < 17 * kSector ||
-            std::memcmp(image_->data() + 16 * kSector + 1, "CD001", 5) != 0) {
+        bool ok = image_->open(path);
+        // a plain ISO, or a Nero image (.nrg) with the ISO data at 0 or after a 300 KB lead-in
+        base_ = UINT64_MAX;
+        for (uint64_t b : {uint64_t(0), uint64_t(307200)})
+            if (ok && base_ == UINT64_MAX && image_->size() >= b + 17 * kSector &&
+                std::memcmp(image_->data() + b + 16 * kSector + 1, "CD001", 5) == 0)
+                base_ = b;
+        if (base_ == UINT64_MAX) {
             error = "not an ISO 9660 image: " + path;
             return false;
         }
     }
-    if (!file("files.cfg")) {
-        error = "no files.cfg on the disc at " + path;
+    if (marker && !file(marker)) {
+        error = std::string("no ") + marker + " on the disc at " + path;
         return false;
     }
     return true;
@@ -89,8 +98,8 @@ bool Disc::open(const std::string& path, std::string& error) {
 // The extent of `disc_path` in the ISO: walk the directory records from the
 // primary volume descriptor's root (names compared upper-case, ";1" dropped).
 bool Disc::iso_lookup(const std::string& disc_path, uint64_t& offset, uint64_t& size) const {
-    const uint8_t* img = image_->data();
-    const uint64_t img_size = image_->size();
+    const uint8_t* img = image_->data() + base_;
+    const uint64_t img_size = image_->size() - base_;
     const uint8_t* root = img + 16 * kSector + 156;
     uint64_t dir = le32(root + 2) * kSector, dir_size = le32(root + 10);
     std::string rest = disc_path;
@@ -148,7 +157,7 @@ Bytes Disc::file(const std::string& disc_path) {
     if (iso_) {
         uint64_t off, size;
         if (iso_lookup(disc_path, off, size)) {
-            b.data = image_->data() + off;
+            b.data = image_->data() + base_ + off;
             b.size = static_cast<size_t>(size);
         }
         return b;
