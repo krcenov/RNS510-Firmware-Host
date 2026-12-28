@@ -1,0 +1,173 @@
+#include "disc.h"
+
+#define NOMINMAX
+#include <windows.h>
+
+#include <algorithm>
+#include <cctype>
+#include <cstring>
+
+namespace nav {
+
+class Mapping {
+public:
+    bool open(const std::string& path) {
+        path_ = path;
+        int n = MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, nullptr, 0);
+        std::wstring w(static_cast<size_t>(n), L'\0');
+        MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, &w[0], n);
+        file_ = CreateFileW(w.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                            FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file_ == INVALID_HANDLE_VALUE) return false;
+        LARGE_INTEGER sz;
+        if (!GetFileSizeEx(file_, &sz) || sz.QuadPart == 0) return false;
+        size_ = static_cast<size_t>(sz.QuadPart);
+        map_ = CreateFileMappingW(file_, nullptr, PAGE_READONLY, 0, 0, nullptr);
+        if (!map_) return false;
+        data_ = static_cast<const uint8_t*>(MapViewOfFile(map_, FILE_MAP_READ, 0, 0, 0));
+        return data_ != nullptr;
+    }
+    ~Mapping() {
+        if (data_) UnmapViewOfFile(data_);
+        if (map_) CloseHandle(map_);
+        if (file_ != INVALID_HANDLE_VALUE) CloseHandle(file_);
+    }
+    const uint8_t* data() const { return data_; }
+    size_t size() const { return size_; }
+    const std::string& path() const { return path_; }
+
+private:
+    std::string path_;
+    HANDLE file_ = INVALID_HANDLE_VALUE;
+    HANDLE map_ = nullptr;
+    const uint8_t* data_ = nullptr;
+    size_t size_ = 0;
+};
+
+namespace {
+constexpr uint64_t kSector = 2048;
+
+std::string upper(std::string s) {
+    for (char& c : s) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    return s;
+}
+
+uint32_t le32(const uint8_t* p) {
+    return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) | (static_cast<uint32_t>(p[2]) << 16) |
+           (static_cast<uint32_t>(p[3]) << 24);
+}
+}  // namespace
+
+Disc::Disc() = default;
+Disc::~Disc() = default;
+
+bool Disc::open(const std::string& path, std::string& error) {
+    path_ = path;
+    DWORD attr = GetFileAttributesA(path.c_str());
+    if (attr == INVALID_FILE_ATTRIBUTES) {
+        error = "no disc at " + path;
+        return false;
+    }
+    iso_ = !(attr & FILE_ATTRIBUTE_DIRECTORY);
+    if (iso_) {
+        image_.reset(new Mapping);
+        if (!image_->open(path) || image_->size() < 17 * kSector ||
+            std::memcmp(image_->data() + 16 * kSector + 1, "CD001", 5) != 0) {
+            error = "not an ISO 9660 image: " + path;
+            return false;
+        }
+    }
+    if (!file("files.cfg")) {
+        error = "no files.cfg on the disc at " + path;
+        return false;
+    }
+    return true;
+}
+
+// The extent of `disc_path` in the ISO: walk the directory records from the
+// primary volume descriptor's root (names compared upper-case, ";1" dropped).
+bool Disc::iso_lookup(const std::string& disc_path, uint64_t& offset, uint64_t& size) const {
+    const uint8_t* img = image_->data();
+    const uint64_t img_size = image_->size();
+    const uint8_t* root = img + 16 * kSector + 156;
+    uint64_t dir = le32(root + 2) * kSector, dir_size = le32(root + 10);
+    std::string rest = disc_path;
+    while (!rest.empty()) {
+        size_t slash = rest.find('/');
+        std::string part = upper(rest.substr(0, slash));
+        rest = slash == std::string::npos ? std::string() : rest.substr(slash + 1);
+        bool found = false;
+        for (uint64_t k = 0; k < dir_size && dir + k < img_size;) {
+            const uint8_t* rec = img + dir + k;
+            uint8_t len = rec[0];
+            if (len == 0) {   // records do not cross sectors: next sector
+                k = (k / kSector + 1) * kSector;
+                continue;
+            }
+            std::string name(reinterpret_cast<const char*>(rec + 33), rec[32]);
+            size_t semi = name.find(';');
+            if (semi != std::string::npos) name.resize(semi);
+            if (!name.empty() && name.back() == '.') name.pop_back();
+            if (upper(name) == part) {
+                dir = le32(rec + 2) * kSector;
+                dir_size = le32(rec + 10);
+                found = true;
+                break;
+            }
+            k += len;
+        }
+        if (!found) return false;
+    }
+    offset = dir;
+    size = dir_size;
+    return offset + size <= img_size;
+}
+
+bool Disc::locate(const std::string& disc_path, std::string& file_path, uint64_t& offset) {
+    Bytes b = file(disc_path);
+    if (!b) return false;
+    if (iso_) {
+        file_path = path_;
+        offset = static_cast<uint64_t>(b.data - image_->data());
+        return true;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::string key = upper(disc_path);
+    auto it = files_.find(key);
+    if (it == files_.end() || !it->second) return false;
+    file_path = it->second->path();
+    offset = 0;
+    return true;
+}
+
+Bytes Disc::file(const std::string& disc_path) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    Bytes b;
+    if (iso_) {
+        uint64_t off, size;
+        if (iso_lookup(disc_path, off, size)) {
+            b.data = image_->data() + off;
+            b.size = static_cast<size_t>(size);
+        }
+        return b;
+    }
+    std::string key = upper(disc_path);
+    auto it = files_.find(key);
+    if (it == files_.end()) {
+        std::unique_ptr<Mapping> m(new Mapping);
+        // the folder's names may be lower- or upper-case: try both spellings
+        std::string lower = disc_path;
+        std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return std::tolower(c); });
+        if (!m->open(path_ + "/" + disc_path) && !(m.reset(new Mapping), m->open(path_ + "/" + lower)) &&
+            !(m.reset(new Mapping), m->open(path_ + "/" + key)))
+            m.reset();
+        it = files_.emplace(key, std::move(m)).first;
+    }
+    if (it->second) {
+        b.data = it->second->data();
+        b.size = it->second->size();
+    }
+    return b;
+}
+
+}  // namespace nav

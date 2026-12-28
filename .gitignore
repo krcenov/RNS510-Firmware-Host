@@ -1,0 +1,14 @@
+# the user's firmware and everything made from it: decompiled code, extracted
+# classes, the run sandbox (never part of this repository)
+firmware_re/
+# build output
+native/build/
+native/bin/
+fwstub/out/
+fwstub/out_replace/
+fwstub/fwstub.jar
+__pycache__/
+*.pyc
+# this computer's settings (the map disc path)
+tools/local.sh
+.vscode/

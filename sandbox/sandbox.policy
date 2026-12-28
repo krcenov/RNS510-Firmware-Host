@@ -1,0 +1,4 @@
+// Bootstrap policy: the JDK and the agent get everything; the agent then
+// installs fwstub.SandboxPolicy (all allowed except leaving the sandbox).
+grant codeBase "jrt:/-" { permission java.security.AllPermission; };
+grant codeBase "file:/R:/fwstub.jar" { permission java.security.AllPermission; };

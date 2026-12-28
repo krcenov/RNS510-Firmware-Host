@@ -1,0 +1,6 @@
+# Natives the host (fwstub.Host) implements: the car's side of the unit.
+vdo.pwr.wrp.PowerWrapperImpl.getPwrMsg()I host
+vdo.pwr.wrp.PowerWrapperImpl.getStatesFromNative()[[Ljava/lang/String; host
+vdo.pwr.impl.svc.ipc.IPCMessageDispatcher.getIPCMessage()Lvdo/pwr/impl/svc/ipc/IPCMessage; host
+# state queries the start-up waits on: the driver is there
+vdo.e60.drivesupport.cddvd.DriveJNIWrapper.isStarted()Z true

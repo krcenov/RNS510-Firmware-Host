@@ -1,0 +1,1204 @@
+// navserver -- a stand-in for the RNS510's navigation engine (navcore): the
+// firmware's Java HMI reaches the engine over TCP on 127.0.0.1, one port per
+// service (naviservice.xml / naviclient.xml). Each message is framed as
+//   int32 protocol id (1 = generic binary), int32 payload size, payload
+// and a payload is
+//   int32 message id, int32 sequence id, int32 listener id, int32 object
+//   handle, then the message's own fields (proto.h).
+// On connect the engine answers with MsgConnectionAck (id 6: header, bool
+// accepted, int32 interface / functional / correction version); the interface
+// version must equal the client's port type's.
+//
+// Requests are decoded with the protocol table (native/tools/navproto_gen.py,
+// written from the user's firmware) and answered by the handlers below with
+// data from the map disc; any other request gets its response with zero /
+// empty / null fields (and new handles for object references).
+//
+// Usage: navserver <log file> <protocol table> <map disc folder or ISO> [lat lon]
+#define NOMINMAX
+#include <winsock2.h>
+#include <ws2tcpip.h>
+
+#include <atomic>
+#include <chrono>
+#include <cstdarg>
+#include <cstdio>
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "address.h"
+#include "disc.h"
+#include "proto.h"
+#include "rns510core.h"
+#include "route.h"
+
+using namespace nav;
+
+namespace {
+
+struct Service {
+    int port;
+    const char* name;                   // the port type
+    int interface_version;              // its INTERFACE_VERSION
+    std::vector<std::string> packages;  // the API packages of its messages
+};
+
+const std::string kApi = "vdo.nav.api.";
+// naviservice.xml's service points with their port types' interface versions
+const Service kServices[] = {
+    {4710, "NavServicePortType", 60,
+     {kApi + "navi.", kApi + "map.", kApi + "route.", kApi + "guidance.", kApi + "positioning.", kApi + "waypoint.",
+      kApi + "roadwayblocking.", kApi + "trafficassessment.", kApi + "downloadmanager.", kApi + "shared."}},
+    {4711, "LocationManagerPortType", 7, {kApi + "location.", kApi + "shared."}},
+    {4712, "SpellerModelPortType", 5, {kApi + "location.", kApi + "shared."}},
+    {4713, "MediaManagerPortType", 9, {kApi + "media.", kApi + "shared."}},
+    {4714, "MediaMdlPortType", 13, {kApi + "media.", kApi + "shared."}},
+    {4719, "ExtensionsDatabaseModelPortType", 2, {kApi + "edb.", kApi + "shared."}},
+    {2305, "PhonemeDataRetrieverPortType", 2, {kApi + "phoneme.", kApi + "shared."}},
+    {2802, "CorridorServicePortType", 1, {kApi + "corridor.", kApi + "shared."}},
+};
+
+constexpr int kProtocolGeneric = 1;
+constexpr int kMsgConnectionAck = 6;
+
+std::mutex g_log_mutex;
+FILE* g_log = stdout;
+
+void logf(const char* fmt, ...) {
+    std::lock_guard<std::mutex> lock(g_log_mutex);
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(g_log, fmt, ap);
+    va_end(ap);
+    fflush(g_log);
+}
+
+Protocol g_proto;
+Disc g_disc;
+AddressData g_addr;
+RoadNet g_net;
+std::atomic<int32_t> g_next_handle{1000};   // handles of the objects this engine hands out
+int32_t next_handle() { return g_next_handle++; }
+
+// --- the car --------------------------------------------------------------------------------
+
+struct Car {
+    double lat = 42.6977, lon = 23.3219;   // default: Sofia
+    float heading = 0, speed = 0, altitude = 550;
+};
+Car g_car;
+
+Value coordinate(double lat, double lon, double alt = 0) {
+    return O("Coordinate", {{"latitude", R(lat)}, {"longitude", R(lon)}, {"altitude", R(alt)}});
+}
+
+// Position(coordinate, heading, speed, validity LATLON|ALTITUDE|HEADING|SPEED, real sensor)
+Value car_position() {
+    return O("Position", {{"coordinate", coordinate(g_car.lat, g_car.lon, g_car.altitude)},
+                          {"heading", R(g_car.heading)},
+                          {"speed", R(g_car.speed)},
+                          {"validity", I(15)},
+                          {"datasource", E("DS_REAL_SENSOR")}});
+}
+
+// MapMatchingPosition(position, MapMatchingResult(on road, street, fully attributed))
+Value car_mm_position() {
+    return O("MapMatchingPosition", {{"position", car_position()},
+                                     {"mapmatching_result", O("MapMatchingResult", {{"status", E("PS_ONROAD")},
+                                                                                    {"roadclass", E("ROAD_CLASS_STREET")},
+                                                                                    {"fullyAttributed", B(true)}})}});
+}
+
+// --- the map disc's identity -----------------------------------------------------------------
+
+struct DiscInfo {
+    std::string area = "Europe", supplier, version, part_number, system_name;
+    std::map<std::string, std::string> part, number, system;   // DBINFO.TXT per brand
+};
+DiscInfo g_info;
+
+std::string field_value(const std::string& line) {
+    size_t q = line.find('"');
+    std::string v = q == std::string::npos ? line.substr(line.find_last_of(" \t") + 1)
+                                           : line.substr(q + 1, line.find('"', q + 1) - q - 1);
+    while (!v.empty() && (v.back() == ' ' || v.back() == '\r')) v.pop_back();
+    return v;
+}
+
+// cdrom.toc ("Area:", "Supplier:", "Version:") and DBINFO.TXT (part / version
+// number and system name per brand).
+void read_disc_info() {
+    Bytes toc = g_disc.file("cdrom.toc");
+    std::string text(reinterpret_cast<const char*>(toc.data), toc.size);
+    size_t k = 0;
+    while (k < text.size()) {
+        size_t e = text.find_first_of("\r\n\0", k);
+        if (e == std::string::npos) e = text.size();
+        std::string line = text.substr(k, e - k);
+        k = e + 1;
+        size_t c = line.find(':');
+        if (c == std::string::npos) continue;
+        std::string key = line.substr(0, c), v = line.substr(c + 1);
+        v.erase(0, v.find_first_not_of(" \t"));
+        while (!v.empty() && (v.back() == ' ' || v.back() == '\t')) v.pop_back();
+        if (key == "Area") g_info.area = v;
+        else if (key == "Supplier") g_info.supplier = v;
+        else if (key == "Version") g_info.version = v;
+    }
+    Bytes db = g_disc.file("DBINFO.TXT");
+    std::string t(reinterpret_cast<const char*>(db.data), db.size);
+    k = 0;
+    while (k < t.size()) {
+        size_t e = t.find('\n', k);
+        if (e == std::string::npos) e = t.size();
+        std::string line = t.substr(k, e - k);
+        k = e + 1;
+        size_t u = line.find('_'), sp = line.find_first_of(" \t");
+        if (u == std::string::npos || sp == std::string::npos || u > sp) continue;
+        std::string key = line.substr(0, u), brand = line.substr(u + 1, sp - u - 1);
+        if (key == "PartNumber") g_info.part[brand] = field_value(line);
+        else if (key == "VersionNumber") g_info.number[brand] = field_value(line);
+        else if (key == "SystemName") g_info.system[brand] = field_value(line);
+    }
+}
+
+// NavMediaInfo of the map database: installed on the hard disk and in use
+Value media_info_hdd() {
+    std::vector<Value> infos;
+    const char* brands[][2] = {{"VW", "NAV_MEDIA_DBINFO_TYPE_VW"},
+                               {"Skoda", "NAV_MEDIA_DBINFO_TYPE_SKODA"},
+                               {"Bentley", "NAV_MEDIA_DBINFO_TYPE_BENTLEY"},
+                               {"Seat", "NAV_MEDIA_DBINFO_TYPE_SEAT"}};
+    for (auto& b : brands)
+        infos.push_back(O("NavMediaDBInfo", {{"type", E(b[1])},
+                                             {"partNumber", S(g_info.part[b[0]])},
+                                             {"versionNumber", S(g_info.number[b[0]])},
+                                             {"systemName", S(g_info.system[b[0]])}}));
+    Value version = O("NavMediaDBVersion",
+                      {{"navMediaCoverage", O("NavMediaCoverage", {{"navMediaCoverage", S(g_info.area)}})},
+                       {"navMediaVendor", O("NavMediaVendor", {{"navMediaVendor", S(g_info.supplier)}})},
+                       {"navMediaVersion", O("NavMediaVersion", {{"navMediaVersion", S(g_info.number["VW"])}})},
+                       {"navMediaPartNumber", O("NavMediaPartNumber", {{"navMediaPartNumber", S(g_info.part["VW"])}})},
+                       {"navMediaDBInfo", A(infos)}});
+    return O("NavMediaInfo", {{"navMediaType", E("NAV_MEDIA_TYPE_HDD")},
+                              {"navMediaAccess", I(1)},
+                              {"navMediaStateDB", E("NAV_MEDIA_STATE_DB_IN_USE_BY_NAVI")},
+                              {"navMediaDBVersion", version},
+                              {"navMediaDBRootPath", S("/hdd/navdb")}});
+}
+
+// --- the speller (destination input) ----------------------------------------------------------
+
+struct Speller {
+    std::mutex m;
+    const Country* country = nullptr;
+    City city;
+    std::string street;
+    std::vector<StreetPoint> street_points;
+    std::string number;
+    std::unique_ptr<NameList> numbers;   // the street's house numbers
+
+    void reset() {
+        country = nullptr;
+        city = City();
+        street.clear();
+        street_points.clear();
+        number.clear();
+        numbers.reset();
+    }
+};
+std::mutex g_spellers_mutex;
+std::map<int32_t, std::shared_ptr<Speller>> g_spellers;
+
+std::shared_ptr<Speller> speller(int32_t handle) {
+    std::lock_guard<std::mutex> lock(g_spellers_mutex);
+    auto& s = g_spellers[handle];
+    if (!s) s = std::make_shared<Speller>();
+    return s;
+}
+
+// The list of names a place type offers now (nullptr: none).
+const NameList* place_list(Speller& s, const std::string& type) {
+    if (type == "PLACE_CATALOG") return &g_addr.country_names();
+    if (type == "PLACE_CITY" && s.country) return &g_addr.city_names(*s.country);
+    if (type == "PLACE_STREET" && s.city.record >= 0) return &g_addr.street_names(s.city);
+    if (type == "PLACE_HOUSENUMBER" && !s.street.empty()) {
+        if (!s.numbers) {
+            std::string joined;
+            for (const HouseRange& r : g_addr.house_ranges(s.street_points))
+                for (int64_t n = r.lo; n <= r.hi && n - r.lo < 2000; ++n) joined += std::to_string(n) + '\n';
+            if (!joined.empty()) joined.pop_back();
+            rc_blob* b = rc_blob_from_joined(joined.data(), static_cast<int64_t>(joined.size()), '\n');
+            s.numbers.reset(new NameList(rc_upper_sorted_unique(b)));
+            rc_blob_free(b);
+        }
+        return s.numbers.get();
+    }
+    return nullptr;
+}
+
+std::string subtype_of(const std::string& type) {
+    return type == "PLACE_CATALOG" ? "PLACE_SUBTYPE_CATALOG_COUNTRY" : "PLACE_SUBTYPE_NONE";
+}
+
+Value place(const std::string& type, const std::string& value) {
+    return O("Place", {{"value", S(value)},
+                       {"description", S(value)},
+                       {"attribute", O("PlaceAttribute", {{"type", E(type)}, {"subtype", E(subtype_of(type))}})},
+                       {"category", E(type == "PLACE_STREET" ? "PLACE_CATEGORY_LINE" : "PLACE_CATEGORY_AREA")}});
+}
+
+Value address_of(Speller& s) {
+    std::vector<Value> places;
+    std::string description;
+    if (s.country) places.push_back(place("PLACE_CATALOG", s.country->name));
+    if (s.city.record >= 0) {
+        std::string city = s.city.name.substr(0, s.city.name.find(','));
+        places.push_back(place("PLACE_CITY", city));
+        description = city;
+    }
+    if (!s.street.empty()) {
+        places.push_back(place("PLACE_STREET", s.street));
+        description = s.street + ", " + description;
+    }
+    if (!s.number.empty()) {
+        places.push_back(place("PLACE_HOUSENUMBER", s.number));
+        description = s.street + " " + s.number + ", " + s.city.name.substr(0, s.city.name.find(','));
+    }
+    return O("Address", {{"description", S(description)}, {"placeList", O("PlaceList", {{"placeList", A(places)}})}});
+}
+
+Value location_state(Speller& s) {
+    std::vector<Value> editable{E("PLACE_CATALOG")};
+    if (s.country) editable.push_back(E("PLACE_CITY"));
+    if (s.city.record >= 0) editable.push_back(E("PLACE_STREET"));
+    if (!s.street.empty()) {
+        const NameList* numbers = place_list(s, "PLACE_HOUSENUMBER");
+        if (numbers && numbers->size()) editable.push_back(E("PLACE_HOUSENUMBER"));
+    }
+    return O("LocationState", {{"validForGuidance", B(s.city.record >= 0)},
+                               {"editablePlaceType", A(editable)},
+                               {"characterSetType", E("CHARACTER_SET_NONE")},
+                               {"address", address_of(s)}});
+}
+
+// The point a speller's address stands for: house number, street or city centre.
+void address_point(Speller& s, double& lat, double& lon, std::string& type) {
+    lat = s.city.lat;
+    lon = s.city.lon;
+    type = "LOCATION_ADDRESS_CITY_CENTER";
+    if (!s.street_points.empty()) {
+        const StreetPoint& p = s.street_points[s.street_points.size() / 2];
+        lat = p.lat;
+        lon = p.lon;
+        type = "LOCATION_ADDRESS_STREET";
+    }
+    if (!s.number.empty()) {
+        // the stretch whose range holds the number, else the nearest range
+        int64_t n = std::atoll(s.number.c_str()), bd = INT64_MAX;
+        for (const HouseRange& r : g_addr.house_ranges(s.street_points)) {
+            int64_t d = n < r.lo ? r.lo - n : n > r.hi ? n - r.hi : 0;
+            if (d < bd) {
+                bd = d;
+                lat = r.lat;
+                lon = r.lon;
+                type = "LOCATION_ADDRESS_HOUSENUMBER";
+            }
+        }
+    }
+}
+
+Value location_of(Speller& s) {
+    if (s.city.record < 0) return Value();
+    double lat, lon;
+    std::string type;
+    address_point(s, lat, lon, type);
+    std::vector<Value> editable;
+    Value state = location_state(s);
+    if (const Value* e = state.get("editablePlaceType")) editable = e->items;
+    return O("Location", {{"address", address_of(s)},
+                          {"locationType", E(type)},
+                          {"coordinate", coordinate(lat, lon)},
+                          {"navDBInfo", O("NavDBInfo", {{"dbVersion", I(std::atoi(g_info.number["VW"].c_str()))},
+                                                        {"cityName", S(s.city.name)},
+                                                        {"streetName", S(s.street)},
+                                                        {"onRoadCoordinate", coordinate(lat, lon)},
+                                                        {"editablePlaceTypes", A(editable)},
+                                                        {"translationType", E("TRANSLATION_TYPE_LATIN")}})}});
+}
+
+// A location handed back to startInput: its places (by value) restore the input.
+void restore(Speller& s, const Value& location) {
+    const Value* addr = location.get("address");
+    const Value* list = addr ? addr->get("placeList") : nullptr;
+    const Value* places = list ? list->get("placeList") : nullptr;
+    if (!places) return;
+    for (const Value& p : places->items) {
+        const Value* attr = p.get("attribute");
+        std::string type = attr ? attr->str_of("type") : std::string();
+        std::string v = NameList::upper(p.str_of("value"));
+        if (type == "PLACE_CATALOG") s.country = g_addr.country_by_name(v);
+        else if (type == "PLACE_CITY" && s.country) s.city = g_addr.city(*s.country, v);
+        else if (type == "PLACE_STREET" && s.city.record >= 0) {
+            s.street = v;
+            s.street_points = g_addr.street_points(s.city, v);
+        } else if (type == "PLACE_HOUSENUMBER") s.number = v;
+    }
+}
+
+// Choosing a place resets the places below it.
+void set_place(Speller& s, const std::string& type, const std::string& value) {
+    if (type == "PLACE_CATALOG") {
+        s.country = g_addr.country_by_name(value);
+        s.city = City();
+        s.street.clear();
+        s.street_points.clear();
+        s.number.clear();
+        s.numbers.reset();
+    } else if (type == "PLACE_CITY" && s.country) {
+        s.city = g_addr.city(*s.country, value);
+        s.street.clear();
+        s.street_points.clear();
+        s.number.clear();
+        s.numbers.reset();
+    } else if (type == "PLACE_STREET" && s.city.record >= 0) {
+        s.street = value;
+        s.street_points = g_addr.street_points(s.city, value);
+        s.number.clear();
+        s.numbers.reset();
+    } else if (type == "PLACE_HOUSENUMBER") {
+        s.number = value;
+    }
+}
+
+// --- sessions, listeners and notifications ------------------------------------------------------
+
+bool send_message(SOCKET s, const Writer& payload);
+std::string simple(const std::string& full);
+std::string clip(std::string s, size_t n);
+
+struct Session {
+    SOCKET socket = INVALID_SOCKET;
+    const Service* svc = nullptr;
+    int conn = 0;
+    std::mutex send_mutex;
+    void send(const Writer& w) {
+        std::lock_guard<std::mutex> lock(send_mutex);
+        send_message(socket, w);
+    }
+};
+using SessionP = std::shared_ptr<Session>;
+
+// An aspect listener: the client registered it on an object (handle) for an aspect;
+// the engine named it (the id its notifications carry).
+struct Listener {
+    std::weak_ptr<Session> session;
+    int32_t id;
+};
+std::mutex g_listeners_mutex;
+std::multimap<std::pair<int32_t, int32_t>, Listener> g_listeners;   // (object handle, aspect id)
+
+// A notification (an ...Nfy message: sequence -1, the listener's id, the sender's handle)
+// to every listener of the object's aspect; handle -1: of that aspect on any object.
+void notify(int32_t handle, int32_t aspect, const std::string& type, const Value& fields) {
+    const Type* t = g_proto.type(type);
+    if (!t) { logf("notify: no message %s\n", type.c_str()); return; }
+    std::vector<std::pair<int32_t, Listener>> to;
+    {
+        std::lock_guard<std::mutex> lock(g_listeners_mutex);
+        for (const auto& kv : g_listeners)
+            if (kv.first.second == aspect && (handle < 0 || kv.first.first == handle)) to.push_back({kv.first.first, kv.second});
+    }
+    for (const auto& hl : to) {
+        SessionP s = hl.second.session.lock();
+        if (!s) continue;
+        Writer w;
+        w.i32(t->message_id);
+        w.i32(-1);   // sequence -1: a callback, not an answer (cfc ModelProxy / ListenerTask)
+        w.i32(hl.second.id);
+        w.i32(hl.first);
+        g_proto.encode_message(w, *t, fields, next_handle);
+        s->send(w);
+        logf("[%s #%d] notify %s (listener %d, handle %d) %s\n", s->svc->name, s->conn, type.c_str(), hl.second.id, hl.first,
+             clip(fields.dump().substr(type.size()), 400).c_str());
+    }
+}
+
+bool has_listener(int32_t handle, int32_t aspect) {
+    std::lock_guard<std::mutex> lock(g_listeners_mutex);
+    return g_listeners.count({handle, aspect}) != 0;
+}
+
+// --- journeys, routes and guidance ---------------------------------------------------------------
+
+// aspect ids (vdo/nav/api/*/aspect/*Aspect.ID)
+constexpr int32_t kRouteStatusChanged = 50398464, kRouteSectionChanged = 50398208, kJourneyStatusChanged = 50397952;
+constexpr int32_t kGuidanceActiveChanged = 33817088, kGuidanceStatusChanged = 33817600, kManeuverChanged = 33818112;
+constexpr int32_t kManeuverProximityChanged = 33817856;
+constexpr int32_t kStreetAddress = 37121, kMapMatchingPosition = 37122;
+
+struct RouteObj {
+    int32_t handle = 0, journey = 0, info = 0;
+    std::mutex m;
+    bool done = false, ok = false;
+    std::string why;
+    nav::Route route;
+};
+using RouteP = std::shared_ptr<RouteObj>;
+std::mutex g_routes_mutex;
+std::map<int32_t, Pt> g_journey_dest;             // journey -> its destination
+std::map<int32_t, std::vector<int32_t>> g_journey_routes;
+std::map<int32_t, RouteP> g_routes;                // by route and by route info handle
+int32_t g_journey_model = 0, g_guidance_model = 0;
+
+struct Guidance {
+    std::mutex m;
+    RouteP route;
+    double along = 0;   // metres driven along the route
+};
+Guidance g_guidance;
+
+RouteP route_obj(int32_t handle) {
+    std::lock_guard<std::mutex> lock(g_routes_mutex);
+    auto it = g_routes.find(handle);
+    return it == g_routes.end() ? nullptr : it->second;
+}
+
+// a route's status: in progress, fully available, or an error
+Value status_fields(RouteObj& r, bool section) {
+    bool done, ok;
+    {
+        std::lock_guard<std::mutex> lock(r.m);
+        done = r.done;
+        ok = r.ok;
+    }
+    auto pick = [&](const char* busy, const char* avail, const char* err) { return E(!done ? busy : ok ? avail : err); };
+    Value v = O(section ? "RouteSectionStatusSet" : "RouteStatusSet",
+                {{"StatusManeuver", pick("STATUS_MANEUVER_FULLYINPROGRESS", "STATUS_MANEUVER_FULLYAVAILABLE", "STATUS_MANEUVER_ERROR")},
+                 {"StatusRoutePath", pick("STATUS_ROUTEPATH_FULLYINPROGRESS", "STATUS_ROUTEPATH_FULLYAVAILABLE", "STATUS_ROUTEPATH_ERROR")},
+                 {"StatusGeneral", pick("STATUS_GENERAL_INITIAL", "STATUS_GENERAL_INITIAL", "STATUS_GENERAL_ERROR")},
+                 {"StatusStreetList", pick("STATUS_STREETLIST_INITIAL", "STATUS_STREETLIST_AVAILABLE", "STATUS_STREETLIST_ERROR")},
+                 {"StatusSpecialityList", pick("STATUS_SPECIALITYLIST_INITIAL", "STATUS_SPECIALITYLIST_AVAILABLE", "STATUS_SPECIALITYLIST_ERROR")},
+                 {"StatusManeuverList", pick("STATUS_MANEUVERLIST_INITIAL", "STATUS_MANEUVERLIST_AVAILABLE", "STATUS_MANEUVERLIST_ERROR")},
+                 {"StatusRouteCriteriaViolation", I(0)},
+                 {"StatusRoadClassStatistic", pick("STATUS_ROADCLASSSTATISTIC_INITIAL", "STATUS_ROADCLASSSTATISTIC_AVAILABLE", "STATUS_ROADCLASSSTATISTIC_ERROR")},
+                 {"RoutePathCalculationProgress", I(done ? 100 : 0)},
+                 {"RoutePathDetailProgress", I(done ? 100 : 0)},
+                 {"StatusRoutePathDetail", pick("STATUS_ROUTEPATHDETAIL_FULLYINPROGRESS", "STATUS_ROUTEPATHDETAIL_FULLYAVAILABLE", "STATUS_ROUTEPATHDETAIL_ERROR")},
+                 {"ErrorCode", E(!done || ok ? "ERROR_INITIAL" : "ERROR_NOROUTEFOUND")}});
+    return v;
+}
+
+// the same with every "...Changed" flag set (a notification)
+Value changed(Value v) {
+    const Type* t = g_proto.type(v.s);
+    if (t)
+        for (const Field& f : t->fields)
+            if (f.name.size() > 7 && f.name.compare(f.name.size() - 7, 7, "Changed") == 0) v.set(f.name, B(true));
+    return v;
+}
+
+void guidance_began(RouteP r);
+
+// A route's calculation: on a worker thread; its listeners hear when it is done.
+void calculate(RouteP r, Pt from, Pt to) {
+    std::thread([r, from, to] {
+        nav::Route route;
+        std::string why;
+        bool ok = g_net.route(from, to, Options(), route, why);
+        {
+            std::lock_guard<std::mutex> lock(r->m);
+            r->route = std::move(route);
+            r->ok = ok;
+            r->why = why;
+            r->done = true;
+        }
+        logf("route %d: %s\n", r->handle,
+             ok ? (std::to_string(static_cast<int>(r->route.length)) + " m, " + std::to_string(static_cast<int>(r->route.time)) +
+                   " s, " + std::to_string(r->route.maneuvers.size()) + " manoeuvres").c_str()
+                : why.c_str());
+        // the client registers its listeners after the handles came back: wait a moment for them
+        for (int k = 0; k < 20 && !has_listener(r->handle, kRouteStatusChanged); ++k)
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        notify(r->handle, kRouteSectionChanged, "RouteSectionChangedNfy",
+               O("RouteSectionChangedNfy", {{"reason", E("ROUTE_ROUTESECTION_STATUSCHANGED")},
+                                            {"routePathCalculationReason", E("ROUTEPATH_CALCULATIONREASON_INITIAL")},
+                                            {"routeSectionId", I(0)},
+                                            {"route__H", I(r->handle)},
+                                            {"routeSectionStatusSet", changed(status_fields(*r, true))}}));
+        notify(r->handle, kRouteStatusChanged, "RouteStatusChangedNfy",
+               O("RouteStatusChangedNfy", {{"route__H", I(r->handle)},
+                                           {"status", changed(status_fields(*r, false))},
+                                           {"routePathCalculationReason", E("ROUTEPATH_CALCULATIONREASON_INITIAL")}}));
+        bool guided;
+        {
+            std::lock_guard<std::mutex> lock(g_guidance.m);
+            guided = g_guidance.route == r;
+        }
+        if (guided) guidance_began(r);
+    }).detach();
+}
+
+Value routes_of(int32_t journey) {
+    std::lock_guard<std::mutex> lock(g_routes_mutex);
+    std::vector<Value> h;
+    for (int32_t r : g_journey_routes[journey]) h.push_back(I(r));
+    return A(h);
+}
+
+// --- the guided route: the current manoeuvre and how far it is -------------------------------------
+
+Value maneuver_value(const nav::Route& r, size_t k) {
+    const Maneuver& m = r.maneuvers[k];
+    bool dest = m.pictogram == "Arrived";
+    bool ring = m.pictogram.compare(0, 10, "Roundabout") == 0;
+    double prev = k ? m.at - r.maneuvers[k - 1].at : m.at;
+    double next = k + 1 < r.maneuvers.size() ? r.maneuvers[k + 1].at - m.at : 0;
+    Value names = O("ManeuverStreetNameSet", {{"roadClass", E("ROAD_CLASS_STREET")},
+                                              {"streetNames", A({O("ManeuverName", {{"name", S(m.name)}, {"speakable", B(true)}})})}});
+    Pt p = r.point_at(m.at);
+    Value v = O(ring ? "ManeuverDescriptionRoundabout" : "ManeuverDescription",
+                {{"ID", I(static_cast<int64_t>(k) + 1)},
+                 {"trafficFlow", E("TRAFFIC_FLOW_RIGHT")},
+                 {"distanceToPreviousManeuverDescription", I(static_cast<int64_t>(prev))},
+                 {"distanceToNextManeuverDescription", I(static_cast<int64_t>(next))},
+                 {"maneuverDescriptionType", E(dest ? "MANEUVERDESCRIPTION_TYPE_DESTINATION" : ring ? "MANEUVERDESCRIPTION_TYPE_ROUNDABOUT"
+                                                                                                  : "MANEUVERDESCRIPTION_TYPE_TURN")},
+                 {"entryStreetnames", O("ManeuverStreetNameSet", {{"roadClass", E("ROAD_CLASS_STREET")},
+                                                                  {"streetNames", A({O("ManeuverName", {{"name", S(r.street_at(m.at - 1))}})})}})},
+                 {"exitStreetnames", names},
+                 {"bargraphUpperLimit", I(300)},
+                 {"location", O("Location", {{"locationType", E("LOCATION_COORDINATE_ON_ROAD")}, {"coordinate", coordinate(p.lat, p.lon)}})},
+                 {"images", A({O("NavigationImage", {{"name", S(m.pictogram)}, {"navigationImageType", E("NAVIGATIONIMAGE_TYPE_MANEUVERICON")}})})}});
+    if (ring) v.set("orientationBarNumberOfExit", I(m.exit));
+    return v;
+}
+
+// the manoeuvre ahead of the car on the guided route (index), -1 without guidance
+int64_t next_maneuver_index(const nav::Route& r, double along) {
+    for (size_t k = 0; k < r.maneuvers.size(); ++k)
+        if (r.maneuvers[k].at > along + 1.0) return static_cast<int64_t>(k);
+    return r.maneuvers.empty() ? -1 : static_cast<int64_t>(r.maneuvers.size()) - 1;
+}
+
+Value guidance_status(bool active) {
+    return O("GuidanceStatusSet", {{"guidanceStatus", E(active ? "GUIDANCE_STATUS_ON_ROUTE" : "GUIDANCE_STATUS_INITIAL")},
+                                   {"guidanceStatusManeuver", E(active ? "GUIDANCE_STATUS_MANEUVER_AVAILABLE" : "GUIDANCE_STATUS_MANEUVER_NOT_AVAILABLE")},
+                                   {"guidanceStatusSpecialArea", E("GUIDANCE_STATUS_SPECIAL_AREA_OUTSIDE")},
+                                   {"lastStage", B(true)},
+                                   {"guidanceStatusRoute", E(active ? "GUIDANCE_STATUS_ROUTE_ON" : "GUIDANCE_STATUS_ROUTE_INITIAL")}});
+}
+
+Value proximity(const nav::Route& r, double along) {
+    int64_t k = next_maneuver_index(r, along);
+    double to_m = k >= 0 ? r.maneuvers[static_cast<size_t>(k)].at - along : 0;
+    return O("ManeuverProximity", {{"maneuverDescriptionId", I(k + 1)},
+                                   {"distanceToManeuverDescription", I(static_cast<int64_t>(std::max(0.0, to_m)))},
+                                   {"distanceToFinalStage", I(static_cast<int64_t>(std::max(0.0, r.length - along)))},
+                                   {"distanceToNextStage", I(static_cast<int64_t>(std::max(0.0, r.length - along)))},
+                                   {"distanceToStages", A({O("StageDistances", {{"distanceToStage", I(static_cast<int64_t>(std::max(0.0, r.length - along)))}})})}});
+}
+
+Value car_mm_position();
+
+// The guided route is ready: its first manoeuvre, and the car starts along it.
+void guidance_began(RouteP r) {
+    if (!r->ok || r->route.maneuvers.empty()) return;
+    notify(g_guidance_model, kManeuverChanged, "ManeuverChangedNfy",
+           O("ManeuverChangedNfy", {{"maneuverDescription", maneuver_value(r->route, static_cast<size_t>(next_maneuver_index(r->route, 0)))}}));
+    notify(g_guidance_model, kManeuverProximityChanged, "ManeuverProximityChangedNfy",
+           O("ManeuverProximityChangedNfy", {{"maneuverProximity", proximity(r->route, 0)}}));
+    // The simulated drive (no GPS on this computer): along the route at the speeds it was
+    // calculated with; positions, the distance to the next manoeuvre, the manoeuvres and the
+    // street go out as the car moves. Guidance ends on arrival.
+    std::thread([r] {
+        const double dt = 0.5;
+        int64_t last_k = next_maneuver_index(r->route, 0);
+        std::string last_street;
+        for (;;) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(static_cast<int>(dt * 1000)));
+            double along, heading = 0;
+            {
+                std::lock_guard<std::mutex> lock(g_guidance.m);
+                if (g_guidance.route != r) return;   // guidance stopped or another route
+                const nav::Route& R = r->route;
+                // the speed the route was costed with here
+                double t0 = R.time_at(g_guidance.along), t1 = R.time_at(g_guidance.along + 20);
+                double v = t1 > t0 ? 20.0 / (t1 - t0) : 8.0;
+                g_guidance.along = std::min(R.length, g_guidance.along + v * dt);
+                along = g_guidance.along;
+                Pt p = R.point_at(along, &heading);
+                g_car.lat = p.lat;
+                g_car.lon = p.lon;
+                g_car.heading = static_cast<float>(heading);
+                g_car.speed = static_cast<float>(along >= R.length ? 0 : v * 3.6);
+            }
+            notify(-1, kMapMatchingPosition, "MapMatchingPositionChangedNfy", O("MapMatchingPositionChangedNfy", {{"position", car_mm_position()}}));
+            notify(g_guidance_model, kManeuverProximityChanged, "ManeuverProximityChangedNfy",
+                   O("ManeuverProximityChangedNfy", {{"maneuverProximity", proximity(r->route, along)}}));
+            int64_t k = next_maneuver_index(r->route, along);
+            if (k != last_k) {
+                last_k = k;
+                notify(g_guidance_model, kManeuverChanged, "ManeuverChangedNfy",
+                       O("ManeuverChangedNfy", {{"maneuverDescription", maneuver_value(r->route, static_cast<size_t>(k))}}));
+            }
+            std::string street = r->route.street_at(along);
+            if (street != last_street) {
+                last_street = street;
+                const Country* c = g_addr.country_at(g_car.lon, g_car.lat);
+                notify(-1, kStreetAddress, "StreetAddressChangedNfy",
+                       O("StreetAddressChangedNfy", {{"address", O("StreetAddressType", {{"country", S(c ? c->name : std::string())},
+                                                                                         {"city", S(g_addr.nearest_city(g_car.lon, g_car.lat).name)},
+                                                                                         {"street", S(street)},
+                                                                                         {"iso2CountryCode", S(c ? c->iso2 : std::string())},
+                                                                                         {"positionProperty", E("POSITION_PROPERTY_URBAN")}})}}));
+            }
+            if (along >= r->route.length) {   // arrived
+                logf("guidance: arrived\n");
+                {
+                    std::lock_guard<std::mutex> lock(g_guidance.m);
+                    if (g_guidance.route == r) g_guidance.route.reset();
+                }
+                notify(g_guidance_model, kGuidanceActiveChanged, "GuidanceActiveChangedNfy", O("GuidanceActiveChangedNfy", {{"guidanceActive", B(false)}}));
+                notify(g_guidance_model, kGuidanceStatusChanged, "GuidanceStatusChangedNfy",
+                       O("GuidanceStatusChangedNfy", {{"guidanceStatusSet", changed(guidance_status(false))}}));
+                return;
+            }
+        }
+    }).detach();
+}
+
+// --- handlers ---------------------------------------------------------------------------------
+
+struct Request {
+    const Value& fields;
+    int32_t handle;
+    const std::string& name;   // simple class name
+    SessionP session;
+};
+using Handler = std::function<Value(const Request&)>;
+
+const std::map<std::string, Handler>& handlers() {
+    static const std::map<std::string, Handler> h = {
+        // the framework: registering for an aspect returns the new listener's id
+        {"MsgModelRegisterForAspect",
+         [](const Request& r) {
+             int32_t id = next_handle();
+             std::lock_guard<std::mutex> lock(g_listeners_mutex);
+             g_listeners.emplace(std::make_pair(r.handle, static_cast<int32_t>(r.fields.int_of("aspectId"))), Listener{r.session, id});
+             return O("MsgResultInt", {{"intResult", I(id)}});
+         }},
+        {"MsgModelDeregisterForAspect",
+         [](const Request& r) {
+             std::lock_guard<std::mutex> lock(g_listeners_mutex);
+             auto range = g_listeners.equal_range({r.handle, static_cast<int32_t>(r.fields.int_of("aspectId"))});
+             for (auto it = range.first; it != range.second;) {
+                 SessionP s = it->second.session.lock();
+                 it = (!s || s == r.session) ? g_listeners.erase(it) : std::next(it);
+             }
+             return Value();
+         }},
+
+        // the engine's configuration: British English, metric
+        {"GetDisplayLanguageReq",
+         [](const Request&) {
+             return O("GetDisplayLanguageRsp",
+                      {{"displayLanguage", O("DisplayLanguage", {{"language", S("en_GB")}, {"transtype", E("TRANSLATION_TYPE_NONE")}})}});
+         }},
+        {"GetVoiceLanguageReq", [](const Request&) { return O("StringResultRsp", {{"result", S("en_GB")}}); }},
+        {"GetUnitOfMeasurementReq", [](const Request&) { return O("GetUnitOfMeasurementRsp", {{"unit", I(0)}}); }},   // metric
+
+        // the map database (the media asked for: only the hard disk holds one)
+        {"GetMediaInfoReq",
+         [](const Request& r) {
+             if (r.fields.str_of("navMediaType") == "NAV_MEDIA_TYPE_HDD") return O("GetMediaInfoRsp", {{"mediaInfo", media_info_hdd()}});
+             return O("GetMediaInfoRsp", {{"mediaInfo", O("NavMediaInfo")}});
+         }},
+
+        // the car's position: GPS 3D fix, on a street
+        {"GetGpsPositionReq", [](const Request&) { return O("GetPositionRsp", {{"position", car_position()}}); }},
+        {"GetDeadReckoningPositionReq", [](const Request&) { return O("GetPositionRsp", {{"position", car_position()}}); }},
+        {"GetMapMatchingPositionReq", [](const Request&) { return O("GetMapMatchingPositionRsp", {{"position", car_mm_position()}}); }},
+        {"GetGpsDetailedPositionReq",
+         [](const Request&) {
+             return O("GetGpsDetailedPositionRsp",
+                      {{"position", O("GpsDetailedPosition", {{"tracking_status", E("GS_3D")}, {"visible_sats", I(9)},
+                                                              {"tracked_sats", I(8)}, {"used_sats", I(8)},
+                                                              {"almanac_available", B(true)}, {"pdop", R(1.5)},
+                                                              {"vdop", R(1.2)}, {"hdop", R(0.9)},
+                                                              {"latitude", R(g_car.lat)}, {"longitude", R(g_car.lon)},
+                                                              {"position_accuracy", R(5)}, {"altitude", R(g_car.altitude)},
+                                                              {"altitude_accuracy", R(10)}, {"hor_speed", R(g_car.speed)},
+                                                              {"hor_speed_accuracy", R(1)}, {"hor_heading", R(g_car.heading)},
+                                                              {"hor_heading_accuracy", R(10)}, {"validity", I(524287)},
+                                                              {"datasource", E("DS_REAL_SENSOR")}})}});
+         }},
+        // where the car is: country, city and street from the disc
+        {"GetStreetAddressReq",
+         [](const Request&) {
+             const Country* c = g_addr.country_at(g_car.lon, g_car.lat);
+             City city = g_addr.nearest_city(g_car.lon, g_car.lat);
+             std::string street = g_addr.road_name(g_addr.nearest_road(g_car.lon, g_car.lat, 0.01));
+             return O("GetStreetAddressRsp",
+                      {{"address", O("StreetAddressType", {{"country", S(c ? c->name : std::string())},
+                                                           {"city", S(city.name.substr(0, city.name.find(',')))},
+                                                           {"street", S(street)},
+                                                           {"iso2CountryCode", S(c ? c->iso2 : std::string())},
+                                                           {"positionProperty", E("POSITION_PROPERTY_URBAN")},
+                                                           {"datasource", E("DS_REAL_SENSOR")}})}});
+         }},
+
+        // destination input: the speller
+        {"SetLocationReq",   // startInput(location): restore its places, else start in the car's country
+         [](const Request& r) {
+             auto s = speller(r.handle);
+             std::lock_guard<std::mutex> lock(s->m);
+             s->reset();
+             const Value* loc = r.fields.get("location");
+             if (loc && !loc->null()) restore(*s, *loc);
+             if (!s->country) s->country = g_addr.country_at(g_car.lon, g_car.lat);
+             return O("LocationStateResultRsp", {{"locationState", location_state(*s)}});
+         }},
+        {"GetListCountReq",
+         [](const Request& r) {
+             auto s = speller(r.handle);
+             std::lock_guard<std::mutex> lock(s->m);
+             const NameList* l = place_list(*s, r.fields.str_of("placeType"));
+             return O("IntResultRsp", {{"result", I(l ? l->size() : 0)}});
+         }},
+        {"GetPossibleCharactersReq",
+         [](const Request& r) {
+             auto s = speller(r.handle);
+             std::lock_guard<std::mutex> lock(s->m);
+             const NameList* l = place_list(*s, r.fields.str_of("placeType"));
+             std::string prefix = NameList::upper(r.fields.str_of("prefix"));
+             int64_t lo = 0, hi = 0;
+             if (l) l->range(prefix, lo, hi);
+             std::string completion = prefix, chars;
+             if (l && hi > lo) {
+                 // the names' common start beyond the prefix
+                 std::string a = l->at(lo), b = l->at(hi - 1);
+                 size_t k = 0;
+                 while (k < a.size() && k < b.size() && a[k] == b[k]) ++k;
+                 while (k > prefix.size() && k < a.size() && (static_cast<unsigned char>(a[k]) & 0xC0) == 0x80) --k;
+                 completion = a.substr(0, std::max(k, prefix.size()));
+                 chars = l->next_chars(lo, hi, completion);
+             }
+             bool complete = hi > lo && l->at(lo) == completion;
+             std::string best = chars.empty() ? std::string() : chars.substr(0, (static_cast<unsigned char>(chars[0]) & 0x80) ? 2 : 1);
+             return O("GetPossibleCharactersRsp",
+                      {{"result", O("PlaceState", {{"completion", S(completion)},
+                                                   {"selectableCharacters", S(chars)},
+                                                   {"startIndex", I(hi > lo ? lo : 0)},
+                                                   {"count", I(hi - lo)},
+                                                   {"bestChar", S(best)},
+                                                   {"complete", B(complete)}})}});
+         }},
+        {"GetListOfPossibilitiesReq",
+         [](const Request& r) {
+             auto s = speller(r.handle);
+             std::lock_guard<std::mutex> lock(s->m);
+             std::string type = r.fields.str_of("placeType");
+             const NameList* l = place_list(*s, type);
+             std::vector<Value> items;
+             int64_t first = r.fields.int_of("index"), n = r.fields.int_of("count");
+             for (int64_t i = std::max<int64_t>(first, 0); l && i < l->size() && i < first + n; ++i)
+                 items.push_back(O("PlaceValue", {{"value", S(l->at(i))},
+                                                  {"attributes", O("PlaceAttribute", {{"type", E(type)}, {"subtype", E(subtype_of(type))}})},
+                                                  {"index", I(i)}}));
+             return O("GetListOfPossibilitiesRsp", {{"result", A(items)}});
+         }},
+        {"SetPlaceReq",
+         [](const Request& r) {
+             auto s = speller(r.handle);
+             std::lock_guard<std::mutex> lock(s->m);
+             std::string type = r.fields.str_of("placeType");
+             const NameList* l = place_list(*s, type);
+             if (l) set_place(*s, type, l->at(r.fields.int_of("index")));
+             return O("LocationStateResultRsp", {{"locationState", location_state(*s)}});
+         }},
+        {"SetPlaceByValueReq",
+         [](const Request& r) {
+             auto s = speller(r.handle);
+             std::lock_guard<std::mutex> lock(s->m);
+             set_place(*s, r.fields.str_of("placeType"), NameList::upper(r.fields.str_of("placeValue")));
+             return O("LocationStateResultRsp", {{"locationState", location_state(*s)}});
+         }},
+        {"FinishInputReq",
+         [](const Request& r) {
+             auto s = speller(r.handle);
+             std::lock_guard<std::mutex> lock(s->m);
+             return O("LocationResultRsp", {{"result", location_of(*s)}});
+         }},
+        {"GetPossiblePlaceTypesReq",
+         [](const Request&) {
+             std::vector<Value> d;
+             for (const char* t : {"PLACE_CATALOG", "PLACE_CITY", "PLACE_STREET", "PLACE_HOUSENUMBER"})
+                 d.push_back(O("PlaceDescriptor", {{"spellable", B(true)},
+                                                   {"attributes", O("PlaceAttribute", {{"type", E(t)}, {"subtype", E(subtype_of(t))}})}}));
+             return O("GetPossiblePlaceTypesRsp", {{"result", A(d)}});
+         }},
+        // the location manager: locations from the speller are already complete
+        {"NormalizeLocationReq",
+         [](const Request& r) {
+             const Value* loc = r.fields.get("location");
+             return O("LocationResultRsp", {{"result", loc ? *loc : Value()}});
+         }},
+        {"IsLocationValidReq",
+         [](const Request& r) {
+             const Value* loc = r.fields.get("location");
+             return O("IsLocationValidRsp", {{"valid", B(loc && !loc->null() && loc->get("coordinate") && !loc->get("coordinate")->null())}});
+         }},
+        {"ValidateLocationReq",
+         [](const Request& r) {
+             const Value* loc = r.fields.get("location");
+             return O("ValidationResultRsp", {{"result", O("ValidationResult", {{"invalidPlace", E("PLACE_NONE")},
+                                                                                {"location", loc ? *loc : Value()}})}});
+         }},
+        // journeys and routes
+        {"GetJourneyModelReq",
+         [](const Request&) {
+             if (!g_journey_model) g_journey_model = next_handle();
+             return O("GetJourneyModelRsp", {{"journeyModel__H", I(g_journey_model)}});
+         }},
+        {"CreateJourneyReq",   // the destination: the last stage's location
+         [](const Request& r) {
+             int32_t h = next_handle();
+             Pt dest{0, 0};
+             const Value* d = r.fields.get("journeyDescription");
+             const Value* stages = d ? d->get("stageList") : nullptr;
+             if (stages && !stages->items.empty()) {
+                 const Value* loc = stages->items.back().get("location");
+                 const Value* c = loc ? loc->get("coordinate") : nullptr;
+                 if (c && !c->null()) dest = {c->get("longitude")->d, c->get("latitude")->d};
+             }
+             std::lock_guard<std::mutex> lock(g_routes_mutex);
+             g_journey_dest[h] = dest;
+             logf("journey %d: to %.5f, %.5f (%zu stages)\n", h, dest.lat, dest.lon, stages ? stages->items.size() : 0);
+             return O("CreateJourneyRsp", {{"result__H", I(h)}});
+         }},
+        {"CalculateRoutesFromToReq",
+         [](const Request& r) {
+             auto ro = std::make_shared<RouteObj>();
+             ro->handle = next_handle();
+             ro->journey = r.handle;
+             Pt dest;
+             {
+                 std::lock_guard<std::mutex> lock(g_routes_mutex);
+                 dest = g_journey_dest[r.handle];
+                 g_routes[ro->handle] = ro;
+                 g_journey_routes[r.handle] = {ro->handle};
+             }
+             calculate(ro, Pt{g_car.lon, g_car.lat}, dest);
+             return O("RouteArrayRsp", {{"result__H", A({I(ro->handle)})}});
+         }},
+        {"GetRoutesReq", [](const Request& r) { return O("RouteArrayRsp", {{"result__H", routes_of(r.handle)}}); }},
+        {"GetRouteStatusSetReq",
+         [](const Request& r) {
+             RouteP ro = route_obj(r.handle);
+             return ro ? O("GetRouteStatusSetRsp", {{"routeStatusSet", status_fields(*ro, false)}}) : Value();
+         }},
+        {"GetRouteSectionStatusSetReq",
+         [](const Request& r) {
+             RouteP ro = route_obj(r.handle);
+             return ro ? O("GetRouteSectionStatusSetRsp", {{"routeSectionStatusSet", status_fields(*ro, true)}}) : Value();
+         }},
+        {"GetSectionCountReq", [](const Request&) { return O("IntResultRsp", {{"result", I(1)}}); }},
+        {"GetRouteIdReq", [](const Request& r) { return O("IntResultRsp", {{"result", I(r.handle)}}); }},
+        {"GetJourneyIdReq", [](const Request& r) { return O("IntResultRsp", {{"result", I(r.handle)}}); }},
+        {"GetRouteInfoReq",
+         [](const Request& r) {
+             RouteP ro = route_obj(r.handle);
+             if (!ro) return Value();
+             std::lock_guard<std::mutex> lock(g_routes_mutex);
+             if (!ro->info) {
+                 ro->info = next_handle();
+                 g_routes[ro->info] = ro;
+             }
+             return O("GetRouteInfoRsp", {{"result__H", I(ro->info)}});
+         }},
+        {"IsGuidedReq",
+         [](const Request& r) {
+             std::lock_guard<std::mutex> lock(g_guidance.m);
+             return O("BooleanResultRsp", {{"result", B(g_guidance.route && g_guidance.route->handle == r.handle)}});
+         }},
+
+        // guidance
+        {"GetGuidanceModelReq",
+         [](const Request&) {
+             if (!g_guidance_model) g_guidance_model = next_handle();
+             return O("GetGuidanceModelRsp", {{"guidanceModel__H", I(g_guidance_model)}});
+         }},
+        {"StartGuidanceReq",
+         [](const Request& r) {
+             RouteP ro = route_obj(static_cast<int32_t>(r.fields.int_of("route__H")));
+             {
+                 std::lock_guard<std::mutex> lock(g_guidance.m);
+                 g_guidance.route = ro;
+                 g_guidance.along = 0;
+             }
+             logf("guidance started on route %d\n", ro ? ro->handle : -1);
+             std::thread([ro] {
+                 std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                 notify(g_guidance_model, kGuidanceActiveChanged, "GuidanceActiveChangedNfy",
+                        O("GuidanceActiveChangedNfy", {{"guidanceActive", B(true)}, {"guidedRoute__H", I(ro ? ro->handle : 0)}}));
+                 notify(g_guidance_model, kGuidanceStatusChanged, "GuidanceStatusChangedNfy",
+                        O("GuidanceStatusChangedNfy", {{"guidanceStatusSet", changed(guidance_status(true))}}));
+                 bool done = false;
+                 if (ro) {
+                     std::lock_guard<std::mutex> lock(ro->m);
+                     done = ro->done;
+                 }
+                 if (done) guidance_began(ro);   // else when its calculation ends
+             }).detach();
+             return Value();
+         }},
+        {"StopGuidanceReq",
+         [](const Request&) {
+             {
+                 std::lock_guard<std::mutex> lock(g_guidance.m);
+                 g_guidance.route.reset();
+             }
+             std::thread([] {
+                 notify(g_guidance_model, kGuidanceActiveChanged, "GuidanceActiveChangedNfy",
+                        O("GuidanceActiveChangedNfy", {{"guidanceActive", B(false)}}));
+                 notify(g_guidance_model, kGuidanceStatusChanged, "GuidanceStatusChangedNfy",
+                        O("GuidanceStatusChangedNfy", {{"guidanceStatusSet", changed(guidance_status(false))}}));
+             }).detach();
+             return Value();
+         }},
+        {"IsGuidanceActiveReq",
+         [](const Request&) {
+             std::lock_guard<std::mutex> lock(g_guidance.m);
+             return O("BooleanResultRsp", {{"result", B(g_guidance.route != nullptr)}});
+         }},
+        {"GetGuidedRouteReq",
+         [](const Request&) {
+             std::lock_guard<std::mutex> lock(g_guidance.m);
+             return O("GetGuidedRouteRsp", {{"route__H", I(g_guidance.route ? g_guidance.route->handle : 0)}});
+         }},
+        {"GetGuidanceStatusSetReq",
+         [](const Request&) {
+             std::lock_guard<std::mutex> lock(g_guidance.m);
+             return O("GetGuidanceStatusSetRsp", {{"guidanceStatusSet", guidance_status(g_guidance.route != nullptr)}});
+         }},
+        {"GetManeuverReq",
+         [](const Request&) {
+             std::lock_guard<std::mutex> lock(g_guidance.m);
+             RouteP ro = g_guidance.route;
+             if (!ro || !ro->ok || ro->route.maneuvers.empty()) return O("GetManeuverRsp");
+             return O("GetManeuverRsp", {{"currentManeuver", maneuver_value(ro->route, static_cast<size_t>(next_maneuver_index(ro->route, g_guidance.along)))}});
+         }},
+        {"GetManeuverProximityReq",
+         [](const Request&) {
+             std::lock_guard<std::mutex> lock(g_guidance.m);
+             RouteP ro = g_guidance.route;
+             if (!ro || !ro->ok) return O("GetManeuverProximityRsp");
+             return O("GetManeuverProximityRsp", {{"maneuverProximityElement", proximity(ro->route, g_guidance.along)}});
+         }},
+        {"DestroySpellerReq",
+         [](const Request& r) {
+             std::lock_guard<std::mutex> lock(g_spellers_mutex);
+             g_spellers.erase(r.handle);
+             return Value();
+         }},
+    };
+    return h;
+}
+
+// --- the connection ---------------------------------------------------------------------------
+
+bool send_all(SOCKET s, const uint8_t* p, size_t n) {
+    while (n) {
+        int k = send(s, reinterpret_cast<const char*>(p), static_cast<int>(n), 0);
+        if (k <= 0) return false;
+        p += k;
+        n -= static_cast<size_t>(k);
+    }
+    return true;
+}
+
+bool recv_all(SOCKET s, uint8_t* p, size_t n) {
+    while (n) {
+        int k = recv(s, reinterpret_cast<char*>(p), static_cast<int>(n), 0);
+        if (k <= 0) return false;
+        p += k;
+        n -= static_cast<size_t>(k);
+    }
+    return true;
+}
+
+bool send_message(SOCKET s, const Writer& payload) {
+    Writer frame;
+    frame.i32(kProtocolGeneric);
+    frame.i32(static_cast<int32_t>(payload.bytes.size()));
+    frame.bytes.insert(frame.bytes.end(), payload.bytes.begin(), payload.bytes.end());
+    return send_all(s, frame.bytes.data(), frame.bytes.size());
+}
+
+std::string simple(const std::string& full) { return full.substr(full.rfind('.') + 1); }
+
+std::string clip(std::string s, size_t n) {
+    if (s.size() > n) s = s.substr(0, n) + "...";
+    return s;
+}
+
+void serve_client(SOCKET c, const Service* svc, int conn) {
+    auto session = std::make_shared<Session>();
+    session->socket = c;
+    session->svc = svc;
+    session->conn = conn;
+    logf("[%s:%d #%d] connected, sending ack (interface version %d)\n", svc->name, svc->port, conn, svc->interface_version);
+    {
+        Writer w;
+        w.i32(kMsgConnectionAck);
+        w.i32(0);
+        w.i32(0);
+        w.i32(0);
+        w.u8(1);   // connection accepted
+        w.i32(svc->interface_version);
+        w.i32(0);
+        w.i32(0);
+        session->send(w);
+    }
+    uint8_t head[8];
+    while (recv_all(c, head, 8)) {
+        Reader h(head, 8);
+        int32_t protocol = h.i32(), size = h.i32();
+        if (size < 16 || size > (64 << 20)) {
+            logf("[%s #%d] bad frame (protocol %d, size %d)\n", svc->name, conn, protocol, size);
+            break;
+        }
+        std::vector<uint8_t> payload(static_cast<size_t>(size));
+        if (!recv_all(c, payload.data(), payload.size())) break;
+        Reader r(payload.data(), payload.size());
+        int32_t id = r.i32(), seq = r.i32(), listener = r.i32(), handle = r.i32();
+        const Type* req = g_proto.request(id, svc->packages);
+        const Exchange* ex = req ? g_proto.exchange(req->name, handle) : nullptr;
+        const Type* rsp = ex ? g_proto.type(ex->response) : nullptr;
+        if (!rsp) {
+            logf("[%s #%d] UNKNOWN msg id=%d seq=%d listener=%d handle=%d (%d bytes)\n", svc->name, conn, id, seq, listener,
+                 handle, size - 16);
+            continue;
+        }
+        Value fields = g_proto.decode_message(r, *req);
+        std::string name = simple(req->name);
+        Value answer;
+        auto hd = handlers().find(name);
+        if (hd != handlers().end()) {
+            try {
+                answer = hd->second(Request{fields, handle, name, session});
+            } catch (const std::exception& e) {
+                logf("[%s #%d] %s failed: %s\n", svc->name, conn, name.c_str(), e.what());
+            }
+        }
+        Writer w;
+        w.i32(rsp->message_id);
+        w.i32(seq);
+        w.i32(listener);
+        w.i32(handle);
+        g_proto.encode_message(w, *rsp, answer, next_handle);
+        session->send(w);
+        logf("[%s #%d] %s%s (seq %d, handle %d) -> %s %s\n", svc->name, conn, name.c_str(),
+             clip(fields.fields.empty() ? std::string() : fields.dump().substr(name.size()), 600).c_str(), seq, handle,
+             simple(rsp->name).c_str(), clip(answer.null() ? std::string("(default)") : answer.dump().substr(simple(rsp->name).size()), 600).c_str());
+    }
+    logf("[%s #%d] closed\n", svc->name, conn);
+    {
+        std::lock_guard<std::mutex> lock(g_listeners_mutex);   // its listeners go with it
+        for (auto it = g_listeners.begin(); it != g_listeners.end();) {
+            SessionP s = it->second.session.lock();
+            it = (!s || s == session) ? g_listeners.erase(it) : std::next(it);
+        }
+    }
+    closesocket(c);
+}
+
+void listen_service(const Service* svc) {
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    BOOL yes = TRUE;   // one engine per port: a second one fails instead of sharing it
+    setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&yes), sizeof yes);
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_port = htons(static_cast<u_short>(svc->port));
+    inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);   // this machine only
+    if (bind(s, reinterpret_cast<sockaddr*>(&a), sizeof a) != 0 || listen(s, 8) != 0) {
+        logf("[%s] cannot listen on 127.0.0.1:%d (error %d)\n", svc->name, svc->port, WSAGetLastError());
+        return;
+    }
+    logf("[%s] listening on 127.0.0.1:%d\n", svc->name, svc->port);
+    static std::atomic<int> conns{0};
+    while (true) {
+        SOCKET c = accept(s, nullptr, nullptr);
+        if (c == INVALID_SOCKET) break;
+        std::thread(serve_client, c, svc, ++conns).detach();
+    }
+}
+
+}  // namespace
+
+// navserver --route <disc> lat lon lat lon: one route, printed (a check of the router)
+int route_check(int argc, char** argv) {
+    std::string error;
+    if (argc < 7 || !g_disc.open(argv[2], error)) { fprintf(stderr, "route check: %s\n", error.c_str()); return 1; }
+    if (!g_addr.load(g_disc, error)) { fprintf(stderr, "route check: %s\n", error.c_str()); return 1; }
+    if (!g_net.open(g_disc, g_addr, error)) { fprintf(stderr, "route check: %s\n", error.c_str()); return 1; }
+    Route r;
+    std::string why;
+    Pt a{std::atof(argv[4]), std::atof(argv[3])}, b{std::atof(argv[6]), std::atof(argv[5])};
+    auto t0 = std::chrono::steady_clock::now();
+    bool ok = g_net.route(a, b, Options(), r, why);
+    double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    if (!ok) {
+        printf("no route (%s), %.0f ms\n", why.c_str(), ms);
+        return 1;
+    }
+    printf("%.0f m, %.0f s, %zu steps, %zu points, %.0f ms\n", r.length, r.time, r.steps.size(), r.points.size(), ms);
+    for (const Maneuver& m : r.maneuvers)
+        printf("  %7.0f m  %-22s %-6.0f exit %d  %s\n", m.at, m.pictogram.c_str(), m.angle, m.exit, m.name.c_str());
+    return 0;
+}
+
+int main(int argc, char** argv) {
+    if (argc > 1 && std::string(argv[1]) == "--route") return route_check(argc, argv);
+    if (argc < 4) {
+        fprintf(stderr, "usage: navserver <log file> <protocol table> <map disc folder or ISO> [lat lon]\n");
+        return 2;
+    }
+    FILE* f = fopen(argv[1], "a");
+    if (f) g_log = f;
+    std::string error;
+    if (!g_proto.load(argv[2], error)) {
+        logf("protocol table: %s (native/tools/navproto_gen.py writes it)\n", error.c_str());
+        return 1;
+    }
+    if (!g_disc.open(argv[3], error) || !g_addr.load(g_disc, error) || !g_net.open(g_disc, g_addr, error)) {
+        logf("map disc: %s\n", error.c_str());
+        return 1;
+    }
+    if (argc >= 6) {
+        g_car.lat = std::atof(argv[4]);
+        g_car.lon = std::atof(argv[5]);
+    }
+    read_disc_info();
+    const Country* here = g_addr.country_at(g_car.lon, g_car.lat);
+    logf("map disc %s: %s, %s, version %s (%s); %d countries; the car at %.5f, %.5f in %s\n", argv[3], g_info.area.c_str(),
+         g_info.supplier.c_str(), g_info.number["VW"].c_str(), g_info.part["VW"].c_str(),
+         static_cast<int>(g_addr.countries().size()), g_car.lat, g_car.lon, here ? here->name.c_str() : "?");
+    std::thread([] {
+        g_addr.load_house_numbers();
+        logf("house numbers loaded\n");
+    }).detach();
+    WSADATA wsa;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return 1;
+    std::vector<std::thread> threads;
+    for (const Service& svc : kServices) threads.emplace_back(listen_service, &svc);
+    for (auto& t : threads) t.join();
+    WSACleanup();
+    return 0;
+}

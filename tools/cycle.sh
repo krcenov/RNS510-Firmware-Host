@@ -1,0 +1,36 @@
+#!/bin/sh
+# One firmware run: stop the previous run's navserver and JVM (PID files in the sandbox),
+# build the native core and navserver, write the protocol table, refresh the sandbox's own
+# files (sandbox/), start navserver and the firmware, wait, summarise, screenshot.
+#   cycle.sh <boot name> [seconds after nav start-up] [FWTRACE prefixes]
+# The map disc (folder or ISO): RNS510_DISC, e.g. set in tools/local.sh (not in git).
+H=$(cd "$(dirname "$0")/.." && pwd)
+[ -f "$H/tools/local.sh" ] && . "$H/tools/local.sh"
+: "${RNS510_DISC:?set RNS510_DISC to the map disc folder or ISO (e.g. in tools/local.sh)}"
+S=$H/firmware_re/sandbox
+cd "$S" || exit 1
+for f in navserver.pid jvm.pid; do
+  [ -f $f ] && taskkill //F //PID "$(cat $f)" >/dev/null 2>&1; rm -f $f
+done
+sleep 2
+cp -r "$H/sandbox/." "$S/"
+python "$H/native/build.py" 2>&1 | grep -i " error\|error C"
+python "$H/native/tools/navproto_gen.py" "$H/firmware_re/decompiled" navproto.txt >/dev/null
+rm -f navserver.log
+"$H/native/bin/navserver.exe" "$(cygpath -w $S/navserver.log)" "$(cygpath -w $S/navproto.txt)" \
+  "$(cygpath -w "$RNS510_DISC")" </dev/null >/dev/null 2>&1 &
+for i in $(seq 1 30); do grep -q "listening on 127.0.0.1:4710" navserver.log 2>/dev/null && break; sleep 1; done
+tasklist //FI "IMAGENAME eq navserver.exe" //FO CSV //NH | head -1 | cut -d'"' -f4 > navserver.pid
+before=$(jps -l | grep vdo.rio.impl.fwk.Main | cut -d' ' -f1)
+(cmd //c "set FWTRACE=$3&& R:\\run.cmd" </dev/null > "$1.log" 2>&1 &)
+for i in $(seq 1 30); do
+  p=$(jps -l | grep vdo.rio.impl.fwk.Main | cut -d' ' -f1 | grep -v "^${before:-none}$" | head -1)
+  [ -n "$p" ] && echo $p > jvm.pid && break; sleep 1
+done
+for i in $(seq 1 40); do grep -q "Finished NavigationController" "$1.log" && break; sleep 5; done
+sleep "${2:-45}"
+echo "engine exchanges: $(grep -c -- '->' navserver.log)"
+grep "UNKNOWN" navserver.log | head -5 | cut -c1-200
+grep -n "OSGi Fwk ERROR\|Exception in thread" "$1.log" | tail -4 | cut -c1-220
+powershell -NoProfile -ExecutionPolicy Bypass -File "$(cygpath -w $H/tools/winshot.ps1)" -ProcId "$(cat jvm.pid)" -OutDir "$(cygpath -w $S)" >/dev/null 2>&1
+echo "screen: $S/screen.png"
