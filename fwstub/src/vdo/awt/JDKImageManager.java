@@ -13,8 +13,7 @@ import javax.imageio.ImageIO;
  * other than VxWorks (not shipped in the firmware): Java 2D instead of
  * WindML. Reads PNG, JPEG, GIF (ImageIO) and the firmware's DDB images
  * ("DDBDDB\x01B__RGB555", u16 width, height, format at offset 16, then
- * zlib: an RGB555 plane and an alpha plane), the same decoding as the map
- * viewer's research/hmi_firmware.decode_ddb(). An existing image passed in
+ * zlib: an RGB555 plane and an alpha plane). An existing image passed in
  * is not reused: a new one is returned.
  */
 public class JDKImageManager extends ImageManager {
