@@ -48,6 +48,9 @@ public:
                std::function<void(const std::string&)> log = nullptr);
     // The disc's countries (eeu.ctr index -> ISO 3166 alpha-3): road-number label styles.
     void countries(std::vector<std::string> iso3_by_index);
+    // Points of interest: the data (once loaded) and the partitions shown (ShowPOIReq).
+    void pois(const class PoiData* data);
+    void poi_partitions(std::vector<int64_t> partitions);
     void view(int32_t handle, const std::function<void(ViewState&)>& change);
     bool view_state(int32_t handle, ViewState& out);
     void car(double lat, double lon, double heading);

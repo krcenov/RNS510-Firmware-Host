@@ -38,6 +38,7 @@
 #include "route.h"
 #include "mapview.h"
 #include "fea.h"
+#include "poi.h"
 
 using namespace nav;
 
@@ -85,6 +86,7 @@ Disc g_disc;
 AddressData g_addr;
 RoadNet g_net;
 FeaFile g_fea;
+PoiData g_poi;
 std::atomic<int32_t> g_next_handle{1000};   // handles of the objects this engine hands out
 int32_t next_handle() { return g_next_handle++; }
 
@@ -942,6 +944,26 @@ const std::map<std::string, Handler>& handlers() {
              return O("GetScreenPositionRsp", {{"position", coordinate(lat, lon)}});
          }},
         // the zoom steps: the unit's scale table, most detailed first
+        // POI categories on the map: MapPOIPartition(dbName, dbPartitions: the partition ids)
+        {"ShowPOIReq",
+         [](const Request& r) {
+             std::vector<int64_t> parts;
+             const Value* list = r.fields.get("partitions");
+             for (const Value& p : list ? list->items : std::vector<Value>()) {
+                 if (p.str_of("dbName") != "POI") continue;
+                 std::string ids = p.str_of("dbPartitions");
+                 for (size_t k = 0; k < ids.size();) {
+                     if (!isdigit(static_cast<unsigned char>(ids[k]))) { ++k; continue; }
+                     size_t e = k;
+                     while (e < ids.size() && isdigit(static_cast<unsigned char>(ids[e]))) ++e;
+                     parts.push_back(std::stoll(ids.substr(k, e - k)));
+                     k = e;
+                 }
+             }
+             logf("map: POI partitions shown: %zu\n", parts.size());
+             g_map.poi_partitions(parts);
+             return Value();
+         }},
         {"GetPossibleScalesReq",
          [](const Request&) {
              std::vector<Value> d;
@@ -1324,6 +1346,13 @@ int main(int argc, char** argv) {
     std::thread([] {
         g_addr.load_house_numbers();
         logf("house numbers loaded\n");
+        std::string error;
+        if (g_poi.load(g_disc, error)) {
+            logf("points of interest loaded: %zu\n", g_poi.lon().size());
+            g_map.pois(&g_poi);
+        } else {
+            logf("points of interest: %s\n", error.c_str());
+        }
     }).detach();
     WSADATA wsa;
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return 1;

@@ -1,10 +1,12 @@
 #include "mapview.h"
 #include "fea.h"
+#include "poi.h"
 
 #define NOMINMAX
 #include <windows.h>
 #include <d2d1_1.h>
 #include <dwrite_3.h>
+#include <wincodec.h>
 
 #include <algorithm>
 #include <chrono>
@@ -46,7 +48,8 @@ constexpr double kFarViews = 3.5;              // 2.5D: how far ahead is drawn, 
 constexpr int kFeaNewPerFrame = 96;
 constexpr float kStreetFontPx = 15.0f;          // street names
 constexpr int kMaxLabels = 24;
-constexpr int kMaxShields = 40;              // the overlap rule thins them
+constexpr int kMaxShields = 40;
+constexpr int kMaxPois = 60;              // the overlap rule thins them
 constexpr float kNumberFontPx = 14.0f;          // road numbers
 constexpr int64_t kLabelMaxScale = 20000;       // street names up to 1:20,000 (mp0: the generalised layers have no names)            // background parcels decoded per frame
 constexpr int64_t kFeaMaxParcels = 2500;       // more in one view: not drawn   // 2.5D: the map plane's tilt and the camera's field of view (degrees)
@@ -256,6 +259,8 @@ struct State {
     std::string number_font_file;   // and for road numbers (Semibold)
     std::map<std::pair<std::string, int>, LabelStyle> label_styles;
     std::vector<std::string> iso3;  // eeu.ctr index -> ISO 3166 alpha-3
+    const PoiData* poi = nullptr;
+    std::vector<int64_t> poi_partitions;   // shown on the map (ShowPOIReq), sorted
     std::function<void(const std::string&)> log;
 };
 State g;
@@ -309,6 +314,8 @@ private:
     void draw_view(ID2D1DeviceContext* dc, const ViewState& v, RECT screen, int64_t& budget);
     void draw_map(ID2D1DeviceContext* t, const Frame& f, const D2D1::Matrix3x2F& place, int64_t& budget);
     void draw_labels(ID2D1DeviceContext* dc, const Frame& f, float x0, float y0);
+    void draw_pois(ID2D1DeviceContext* dc, const Frame& f, float x0, float y0);
+    ID2D1Bitmap* poi_bitmap(ID2D1DeviceContext* dc, int64_t partition);
     void init_text();
     const std::string& name_of(int64_t record);
     GeometryP geometry(int layer, int64_t id, int64_t& budget);
@@ -329,6 +336,8 @@ private:
     double route_lon0_ = 0, route_lat0_ = 0;
     bool more_ = false;   // tiles left to load: draw again soon
     IDWriteFactory5* dwrite_ = nullptr;
+    IWICImagingFactory* wic_ = nullptr;
+    std::map<int64_t, ID2D1Bitmap*> poi_bitmaps_;   // per partition (for the current target)
     IDWriteTextFormat* street_format_ = nullptr;
     std::map<int64_t, std::string> names_;            // eeu.rd record -> name
     std::vector<GeometryP> frame_tiles_;              // the tiles drawn in this view (their named segments)
@@ -403,6 +412,8 @@ void Renderer::run() {
         D2D1_DASH_STYLE_SOLID, 0.0f, D2D1_STROKE_TRANSFORM_TYPE_FIXED);   // widths in pixels at any zoom
     factory_->CreateStrokeStyle(sp, nullptr, 0, &stroke_);
     init_text();
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic_));
     auto last = std::chrono::steady_clock::now() - std::chrono::seconds(1);
     for (;;) {
         MsgWaitForMultipleObjects(0, nullptr, FALSE, 50, QS_ALLINPUT);
@@ -543,6 +554,8 @@ void Renderer::render() {
         release(flat_dc_);
         release(flat_);
         flat_size_ = {0, 0};
+        for (auto& kv : poi_bitmaps_) release(kv.second);
+        poi_bitmaps_.clear();
         release(target_);
     }
     release(dc);
@@ -750,6 +763,67 @@ void Renderer::init_text() {
               (SUCCEEDED(hr) ? "" : " (text format failed)"));
     }
     release(collection);
+}
+
+// A POI category's icon (PNG from POI.DB3) as a bitmap of the window's target.
+ID2D1Bitmap* Renderer::poi_bitmap(ID2D1DeviceContext* dc, int64_t partition) {
+    auto it = poi_bitmaps_.find(partition);
+    if (it != poi_bitmaps_.end()) return it->second;
+    ID2D1Bitmap* bmp = nullptr;
+    const PoiIcon* ic = g.poi->icon(partition);
+    if (ic && wic_ && !ic->png.empty()) {
+        IWICStream* stream = nullptr;
+        IWICBitmapDecoder* dec = nullptr;
+        IWICBitmapFrameDecode* frame = nullptr;
+        IWICFormatConverter* conv = nullptr;
+        if (SUCCEEDED(wic_->CreateStream(&stream)) &&
+            SUCCEEDED(stream->InitializeFromMemory(const_cast<BYTE*>(ic->png.data()), static_cast<DWORD>(ic->png.size()))) &&
+            SUCCEEDED(wic_->CreateDecoderFromStream(stream, nullptr, WICDecodeMetadataCacheOnLoad, &dec)) &&
+            SUCCEEDED(dec->GetFrame(0, &frame)) && SUCCEEDED(wic_->CreateFormatConverter(&conv)) &&
+            SUCCEEDED(conv->Initialize(frame, GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeCustom)))
+            dc->CreateBitmapFromWicBitmap(conv, nullptr, &bmp);
+        release(conv);
+        release(frame);
+        release(dec);
+        release(stream);
+    }
+    poi_bitmaps_[partition] = bmp;
+    return bmp;
+}
+
+// The POIs of the categories shown on the map (ShowPOIReq), within their zoom limit, with
+// their own icons, upright at their positions (the icon's hotspot on the point).
+void Renderer::draw_pois(ID2D1DeviceContext* dc, const Frame& f, float x0, float y0) {
+    std::vector<int64_t> parts;
+    {
+        std::lock_guard<std::mutex> lock(g.m);
+        parts = g.poi_partitions;
+    }
+    if (!g.poi || !g.poi->ready() || parts.empty()) return;
+    const double span_m = f.h * f.mpp;
+    std::vector<int64_t> ids = g.poi->in_box(f.lon0, f.lon1, f.lat0, f.lat1, span_m, parts);
+    int drawn = 0;
+    dc->SetTransform(D2D1::Matrix3x2F::Identity());
+    std::vector<D2D1_RECT_F> placed;
+    for (int64_t i : ids) {
+        if (drawn >= kMaxPois) break;
+        size_t s = static_cast<size_t>(i);
+        D2D1_POINT_2F p;
+        if (!f.project(f.flat(g.poi->lon()[s], g.poi->lat()[s]), p) || p.x < 0 || p.y < 0 || p.x > f.w || p.y > f.h) continue;
+        const PoiIcon* ic = g.poi->icon(g.poi->partition()[s]);
+        ID2D1Bitmap* bmp = ic ? poi_bitmap(dc, g.poi->partition()[s]) : nullptr;
+        if (!bmp) continue;
+        D2D1_SIZE_F sz = bmp->GetSize();
+        D2D1_RECT_F r = D2D1::RectF(x0 + p.x - ic->hotspot_x, y0 + p.y - ic->hotspot_y, x0 + p.x - ic->hotspot_x + sz.width,
+                                    y0 + p.y - ic->hotspot_y + sz.height);
+        bool clash = false;
+        for (const D2D1_RECT_F& q : placed)
+            clash = clash || !(r.right < q.left || q.right < r.left || r.bottom < q.top || q.bottom < r.top);
+        if (clash) continue;
+        placed.push_back(r);
+        dc->DrawBitmap(bmp, r);
+        ++drawn;
+    }
 }
 
 // The firmware's label palette (Labeling/Colors/Label_custom_NN, day values).
@@ -1031,6 +1105,7 @@ void Renderer::draw_view(ID2D1DeviceContext* dc, const ViewState& v, RECT screen
         }
     }
 
+    draw_pois(dc, f, x0, y0);
     draw_labels(dc, f, x0, y0);
 
     // the car: an arrow along its heading, at the anchor (flattened on the tilted plane)
@@ -1082,6 +1157,19 @@ void MapLayer::start(RoadNet* net, const FeaFile* fea, const std::string& map_co
         }
     }
     std::thread([] { Renderer().run(); }).detach();
+}
+
+void MapLayer::pois(const PoiData* data) {
+    std::lock_guard<std::mutex> lock(g.m);
+    g.poi = data;
+    g.dirty = true;
+}
+
+void MapLayer::poi_partitions(std::vector<int64_t> partitions) {
+    std::sort(partitions.begin(), partitions.end());
+    std::lock_guard<std::mutex> lock(g.m);
+    g.poi_partitions = std::move(partitions);
+    g.dirty = true;
 }
 
 void MapLayer::countries(std::vector<std::string> iso3_by_index) {
