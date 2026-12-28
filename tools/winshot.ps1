@@ -13,14 +13,27 @@ public class W {
   [DllImport("user32.dll")] public static extern int GetClassName(IntPtr h, StringBuilder s, int n);
   [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h, IntPtr dc, uint flags);
   [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr h, int attr, out RECT r, int size);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindow(string cls, string title);
   [StructLayout(LayoutKind.Sequential)] public struct RECT { public int L, T, R, B; }
+  // The screen as the unit shows it: navserver's map layer wherever the HMI paints its colour key (magenta).
+  public static void Compose(System.Drawing.Bitmap screen, System.Drawing.Bitmap map) {
+    var r = new System.Drawing.Rectangle(0, 0, screen.Width, screen.Height);
+    var s = screen.LockBits(r, System.Drawing.Imaging.ImageLockMode.ReadWrite, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+    var m = map.LockBits(r, System.Drawing.Imaging.ImageLockMode.ReadOnly, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+    int n = s.Stride / 4 * screen.Height;
+    var sp = new int[n]; var mp = new int[n];
+    Marshal.Copy(s.Scan0, sp, 0, n); Marshal.Copy(m.Scan0, mp, 0, n);
+    for (int k = 0; k < n; k++) if ((sp[k] & 0xFFFFFF) == 0xFF00FF) sp[k] = mp[k];
+    Marshal.Copy(sp, 0, s.Scan0, n);
+    screen.UnlockBits(s); map.UnlockBits(m);
+  }
   public static List<IntPtr> Of(uint pid) {
     var l = new List<IntPtr>();
     EnumWindows((h, x) => { uint p; GetWindowThreadProcessId(h, out p); if (p == pid) l.Add(h); return true; }, IntPtr.Zero);
     return l;
   }
 }
-"@
+"@ -ReferencedAssemblies System.Drawing
 $i = 0
 foreach ($h in [W]::Of([uint32]$ProcId)) {
   $r = New-Object W+RECT; [void][W]::GetWindowRect($h, [ref]$r)
@@ -33,7 +46,19 @@ foreach ($h in [W]::Of([uint32]$ProcId)) {
     [void][W]::PrintWindow($h, $dc, 2); $g.ReleaseHdc($dc); $g.Dispose()
     $f = Join-Path $OutDir ("fw_window_$i.png"); $bmp.Save($f); "  saved $f"; $i++
     # the unit's screen: the visible 800x480 window
-    if ([W]::IsWindowVisible($h) -and $w -eq 800 -and $hh -eq 480) { $bmp.Save((Join-Path $OutDir "screen.png")) }
+    if ([W]::IsWindowVisible($h) -and $w -eq 800 -and $hh -eq 480) {
+      $layer = [W]::FindWindow("RNS510MapLayer", [NullString]::Value)
+      if ($layer -ne [IntPtr]::Zero) {
+        # the screen painted by the window itself (flags 0): the colour key stays magenta
+        $g = [System.Drawing.Graphics]::FromImage($bmp); $dc = $g.GetHdc()
+        [void][W]::PrintWindow($h, $dc, 0); $g.ReleaseHdc($dc); $g.Dispose()
+        $map = New-Object System.Drawing.Bitmap 800, 480
+        $mg = [System.Drawing.Graphics]::FromImage($map); $mdc = $mg.GetHdc()
+        [void][W]::PrintWindow($layer, $mdc, 2); $mg.ReleaseHdc($mdc); $mg.Dispose()
+        [W]::Compose($bmp, $map); $map.Dispose()
+      }
+      $bmp.Save((Join-Path $OutDir "screen.png"))
+    }
     # the unit's front (the bezel frame with the screen over it): as shown on the desktop
     if ([W]::IsWindowVisible($h) -and $w -gt 1000) {
       $v = New-Object W+RECT; [void][W]::DwmGetWindowAttribute($h, 9, [ref]$v, 16)   # the visible frame

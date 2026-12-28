@@ -163,7 +163,7 @@ def schema(root):
             def resolve(t, imports=imports, pkg=pkg):
                 return t if "." in t else imports.get(t, pkg + "." + t)
 
-            consts = re.findall(r"public static final \w+ (\w+) = new \w+\((-?\d+), \"", src)
+            consts = re.findall(r"public static final \w+ (\w+) = new \w+\(\s*(-?\d+),\s*\"", src)   # one line or several
             if consts and "extends Enum" in src:
                 lines.append("E %s %s" % (name, " ".join("%s=%s" % c for c in consts)))
                 continue

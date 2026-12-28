@@ -485,6 +485,7 @@ constexpr int32_t kRouteStatusChanged = 50398464, kRouteSectionChanged = 5039820
 constexpr int32_t kGuidanceActiveChanged = 33817088, kGuidanceStatusChanged = 33817600, kManeuverChanged = 33818112;
 constexpr int32_t kManeuverProximityChanged = 33817856;
 constexpr int32_t kStreetAddress = 37121, kMapMatchingPosition = 37122;
+constexpr int32_t kMapConfigurationChanged = 33685760;
 
 struct RouteObj {
     int32_t handle = 0, journey = 0, info = 0;
@@ -1121,6 +1122,18 @@ const std::map<std::string, Handler>& handlers() {
              parts.erase(std::unique(parts.begin(), parts.end()), parts.end());
              logf("map: POI partitions shown: %zu\n", parts.size());
              g_map.poi_partitions(parts);
+             return Value();
+         }},
+        // the scale unit set: the map configuration's listeners hear that the scales changed and
+        // fetch them again (MapConfigZoomTableControlAdapter builds the zoom button's table from them)
+        {"SetScaleUnitReq",
+         [](const Request& r) {
+             int32_t handle = r.handle;
+             std::thread([handle] {
+                 std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                 notify(handle, kMapConfigurationChanged, "ConfigurationChangedNfy",
+                        O("ConfigurationChangedNfy", {{"type", E("MAP_CONFIGURATION_EVENT_SCALE_CHANGED")}}));
+             }).detach();
              return Value();
          }},
         {"GetPossibleScalesReq",

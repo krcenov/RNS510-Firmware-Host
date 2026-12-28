@@ -27,10 +27,12 @@ namespace nav {
 
 // 1:n, label, road layer (0 = mp0 ... 4 = mg4); index 0 most detailed
 const MapScale kMapScales[] = {
-    {5000, "50m", 0},       {10000, "100m", 0},     {20000, "200m", 0},     {50000, "500m", 1},
-    {100000, "1km", 1},     {200000, "2km", 2},     {500000, "5km", 3},     {1000000, "10km", 3},
-    {2000000, "20km", 4},   {5000000, "50km", 4},   {10000000, "100km", 4}, {20000000, "200km", 4},
-    {50000000, "500km", 4},
+    // labels "<number> <unit>": the HMI splits them at the space (MapZoomScaleItem), the unit
+    // one of m, ft, yd, km, mi
+    {5000, "50 m", 0},       {10000, "100 m", 0},     {20000, "200 m", 0},     {50000, "500 m", 1},
+    {100000, "1 km", 1},     {200000, "2 km", 2},     {500000, "5 km", 3},     {1000000, "10 km", 3},
+    {2000000, "20 km", 4},   {5000000, "50 km", 4},   {10000000, "100 km", 4}, {20000000, "200 km", 4},
+    {50000000, "500 km", 4},
 };
 const int kMapScaleCount = static_cast<int>(sizeof kMapScales / sizeof kMapScales[0]);
 
@@ -804,14 +806,26 @@ void Renderer::draw_pois(ID2D1DeviceContext* dc, const Frame& f, float x0, float
     if (!g.poi || !g.poi->ready() || parts.empty()) return;
     const double span_m = f.h * f.mpp;
     std::vector<int64_t> ids = g.poi->in_box(f.lon0, f.lon1, f.lat0, f.lat1, span_m, parts);
-    int drawn = 0;
-    dc->SetTransform(D2D1::Matrix3x2F::Identity());
-    std::vector<D2D1_RECT_F> placed;
+    // nearest the car first (the disc gives every partition the same MapPriority), so the
+    // icons that make way are the far ones
+    struct At { float d; int64_t i; D2D1_POINT_2F p; };
+    std::vector<At> at;
     for (int64_t i : ids) {
-        if (drawn >= kMaxPois) break;
         size_t s = static_cast<size_t>(i);
         D2D1_POINT_2F p;
         if (!f.project(f.flat(g.poi->lon()[s], g.poi->lat()[s]), p) || p.x < 0 || p.y < 0 || p.x > f.w || p.y > f.h) continue;
+        float dx = p.x - static_cast<float>(f.ax), dy = p.y - static_cast<float>(f.ay);
+        at.push_back({dx * dx + dy * dy, i, p});
+    }
+    std::sort(at.begin(), at.end(), [](const At& a, const At& b) { return a.d < b.d; });
+    int drawn = 0;
+    dc->SetTransform(D2D1::Matrix3x2F::Identity());
+    std::vector<D2D1_RECT_F> placed;
+    constexpr float kGap = 3;   // pixels kept clear between icons
+    for (const At& a : at) {
+        if (drawn >= kMaxPois) break;
+        size_t s = static_cast<size_t>(a.i);
+        D2D1_POINT_2F p = a.p;
         const PoiIcon* ic = g.poi->icon(g.poi->partition()[s]);
         ID2D1Bitmap* bmp = ic ? poi_bitmap(dc, g.poi->partition()[s]) : nullptr;
         if (!bmp) continue;
@@ -820,7 +834,7 @@ void Renderer::draw_pois(ID2D1DeviceContext* dc, const Frame& f, float x0, float
                                     y0 + p.y - ic->hotspot_y + sz.height);
         bool clash = false;
         for (const D2D1_RECT_F& q : placed)
-            clash = clash || !(r.right < q.left || q.right < r.left || r.bottom < q.top || q.bottom < r.top);
+            clash = clash || !(r.right + kGap < q.left || q.right + kGap < r.left || r.bottom + kGap < q.top || q.bottom + kGap < r.top);
         if (clash) continue;
         placed.push_back(r);
         dc->DrawBitmap(bmp, r);
