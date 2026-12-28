@@ -758,7 +758,11 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
                         L"--add-exports", L"java.base/jdk.internal.org.objectweb.asm=ALL-UNNAMED", L"--add-exports",
                         L"java.base/jdk.internal.org.objectweb.asm.commons=ALL-UNNAMED",
                         L"-javaagent:" + R + L"fwstub.jar=" + R + L"stubs.txt", L"-Dfwstub.logfile=" + R + L"fwstub.log",
-                        L"-Dfwstub.sandbox=" + R, L"-Dfwstub.os.name=VxWorks", L"-Dfwstub.trace=" + env(L"FWTRACE"),
+                        L"-Dfwstub.sandbox=" + R, L"-Dfwstub.os.name=VxWorks",
+                        // the unit's platform for the OSGi framework: bundles that carry their
+                        // native libraries (firmware up to 2680) pick the clause for it
+                        L"-Dorg.osgi.framework.os.name=VxWorks", L"-Dorg.osgi.framework.processor=ppc",
+                        L"-Dfwstub.trace=" + env(L"FWTRACE"),
                         L"-Dfwstub.context=" + env(L"FWCTX"), L"-Djava.io.tmpdir=" + R + L"tmp",
                         L"-Djava.awt.headless=false", L"-Dsun.java2d.d3d=false", L"-cp", cp, L"vdo.rio.impl.fwk.Main"},
                        R + L"tffs0\\data", log, &jvm_pid);

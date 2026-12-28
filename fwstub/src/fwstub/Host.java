@@ -609,6 +609,14 @@ public class Host implements Function<Object[], Object> {
                 return null;
             case "vdo.svc.media.dirscan.ContainerReader.readDir(Ljava/lang/String;)[B":
                 return Media.readDir((String) a[2]);
+            case "vdo.sf.diag.configadaptor.EcuDataServiceImpl.setRegistryData(I[BIBB)I":
+                return Nvr.set((Integer) a[2], (byte[]) a[3], (Integer) a[4]);
+            case "vdo.sf.diag.configadaptor.EcuDataServiceImpl.getRegistryData(III)[B":
+                return Nvr.get((Integer) a[2], (Integer) a[3], (Integer) a[4]);
+            case "vdo.sf.diag.configadaptor.EcuDataServiceImpl.getItemSize(II)I":
+                return Nvr.size((Integer) a[2], (Integer) a[3]);
+            case "vdo.sf.diag.configadaptor.EcuDataServiceImpl.deleteRegistryItem(II)Z":
+                return Nvr.delete((Integer) a[2], (Integer) a[3]);
             case "vdo.pwr.wrp.PowerWrapperImpl.getPwrMsg()I":
                 return take(PWR);
             case "vdo.pwr.wrp.PowerWrapperImpl.getStatesFromNative()[[Ljava/lang/String;":

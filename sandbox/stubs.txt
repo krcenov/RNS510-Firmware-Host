@@ -8,6 +8,11 @@ vdo.pwr.impl.svc.ipc.IPCMessageDispatcher.getIPCMessage()Lvdo/pwr/impl/svc/ipc/I
 vdo.bsl.impl.svc.clog.NativeLoggerProxy.nativeLog(ILjava/lang/String;)V host
 vdo.bsl.impl.svc.clog.NativeLoggerProxy.nativeLog(ILjava/lang/String;Ljava/lang/String;)V host
 vdo.bsl.impl.svc.clog.NativeLoggerProxy.nativeLog(ILjava/lang/String;Ljava/lang/String;Ljava/lang/String;)V host
+# the unit's NVR coding store (registry values coded "NVR"): fwstub.Nvr
+vdo.sf.diag.configadaptor.EcuDataServiceImpl.setRegistryData(I[BIBB)I host
+vdo.sf.diag.configadaptor.EcuDataServiceImpl.getRegistryData(III)[B host
+vdo.sf.diag.configadaptor.EcuDataServiceImpl.getItemSize(II)I host
+vdo.sf.diag.configadaptor.EcuDataServiceImpl.deleteRegistryItem(II)Z host
 # the media admin's folder reading (SD card, discs): fwstub.Media.readDir
 vdo.svc.media.dirscan.ContainerReader.readDir(Ljava/lang/String;)[B host
 # state queries the start-up waits on: the driver is there

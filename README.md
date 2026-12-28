@@ -39,7 +39,8 @@ Not yet:
 
 ## What you need
 
-- **A firmware update disc** (ISO, Nero `.nrg` or its folder), e.g. firmware 6276, or just
+- **A firmware update disc** (ISO, Nero `.nrg` or its folder), e.g. firmware 6276
+  (tested: 900, 1100, 2680, 4120, 5238, 6276), or just
   its HMI image `APPS/SILVER_1/RNSMIDEC/PROG/A_HDD.FRG`. Optionally an older firmware
   disc (900 to 2680) for the sound mixer files, which later firmware doesn't carry.
 - **A map disc** (ISO or folder), e.g. `CD_8555.ISO`, "EU East V17".
