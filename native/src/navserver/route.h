@@ -100,6 +100,8 @@ public:
     // from a cache of its own.
     std::vector<int64_t> tiles_in_box(int layer, double x0, double x1, double y0, double y1) const;
     TileP draw_tile(int layer, int64_t id);
+    // A road's name (eeu.rd record; "" when it has none).
+    std::string road_name(int64_t record) const;
 
 private:
     struct Layer {

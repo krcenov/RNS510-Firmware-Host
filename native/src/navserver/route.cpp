@@ -314,6 +314,11 @@ TileP RoadNet::decode(int layer, int64_t id) {
     return t;
 }
 
+std::string RoadNet::road_name(int64_t record) const {
+    std::string n = addr_ ? addr_->road_name(record) : std::string();
+    return !n.empty() && n[0] == '[' ? std::string() : n;   // "[road id]": no name
+}
+
 std::vector<int64_t> RoadNet::tiles_in_box(int layer, double x0, double x1, double y0, double y1) const {
     const Layer& L = layers_[layer];
     std::vector<int64_t> out;

@@ -1306,7 +1306,7 @@ int main(int argc, char** argv) {
     }
     bool fea = g_fea.open(g_disc);
     logf("background map (eeuz.fea): %s, %d layers\n", fea ? "read" : "missing", static_cast<int>(g_fea.layers().size()));
-    g_map.start(&g_net, fea ? &g_fea : nullptr, map_config);
+    g_map.start(&g_net, fea ? &g_fea : nullptr, map_config, [](const std::string& m) { logf("%s\n", m.c_str()); });
     g_map.car(g_car.lat, g_car.lon, g_car.heading);
     read_disc_info();
     const Country* here = g_addr.country_at(g_car.lon, g_car.lat);

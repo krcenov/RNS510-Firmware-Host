@@ -4,6 +4,7 @@
 #define NOMINMAX
 #include <windows.h>
 #include <d2d1_1.h>
+#include <dwrite_3.h>
 
 #include <algorithm>
 #include <chrono>
@@ -41,7 +42,10 @@ constexpr int kTileNewPerFrame = 48;       // tiles decoded per frame (a wide vi
 constexpr size_t kGeometryCache = 3000;
 constexpr double kTilt = 52.0, kFovY = 40.0;
 constexpr double kFarViews = 3.5;              // 2.5D: how far ahead is drawn, in view heights
-constexpr int kFeaNewPerFrame = 96;            // background parcels decoded per frame
+constexpr int kFeaNewPerFrame = 96;
+constexpr float kStreetFontPx = 15.0f;          // street names
+constexpr int kMaxLabels = 24;
+constexpr int64_t kLabelMaxScale = 20000;       // street names up to 1:20,000 (mp0: the generalised layers have no names)            // background parcels decoded per frame
 constexpr int64_t kFeaMaxParcels = 2500;       // more in one view: not drawn   // 2.5D: the map plane's tilt and the camera's field of view (degrees)
 
 template <class T> void release(T*& p) {
@@ -69,6 +73,7 @@ struct Colours {
     D2D1_COLOR_F line[kDesignClasses + 1], outline[kDesignClasses + 1];
     D2D1_COLOR_F route = D2D1::ColorF(0x1c8bfe), route_outline = D2D1::ColorF(0x204098);
     D2D1_COLOR_F car = D2D1::ColorF(0xe03020), car_outline = D2D1::ColorF(0xffffff);
+    D2D1_COLOR_F street_text = D2D1::ColorF(0x000000), halo = D2D1::ColorF(0xffffff, 0.85f);
     Colours() {
         const uint32_t l[] = {0xf0f0f0, 0xe0e010, 0xf8f8b0, 0xf8f8f8, 0xc8c8c8, 0x30469e};
         const uint32_t o[] = {0x204098, 0x707070, 0x686868, 0x787878, 0x787878, 0x30469e};
@@ -119,6 +124,7 @@ void read_colours(const std::string& path, Colours& c) {
         get("/RoadNetwork/Design/Class" + std::to_string(k) + "/Outlinecolor", c.outline[k]);
     }
     get("/Feature/Ferry/Linecolor", c.line[kFerry]);
+    get("/Labeling/Colors/Label_custom_12", c.street_text);   // maplabel.cfg: named roads use text colour 12
     c.outline[kFerry] = c.line[kFerry];
 }
 
@@ -166,9 +172,17 @@ using FeaGeometryP = std::shared_ptr<FeaGeometry>;
 
 // A tile's roads as Direct2D geometry, one path per design class, in metres from the
 // tile's origin (east, south).
+struct NamedSegment {
+    int64_t record;   // eeu.rd: the name
+    int cls;          // design class
+    double lon, lat;  // the middle of the segment
+    double length;    // metres
+};
+
 struct TileGeometry {
     double lon0 = 0, lat0 = 0;
     ID2D1PathGeometry* path[kDesignClasses + 1] = {};
+    std::vector<NamedSegment> named;
     ~TileGeometry() {
         for (auto& p : path) release(p);
     }
@@ -185,6 +199,8 @@ struct State {
     RoadNet* net = nullptr;
     const FeaFile* fea = nullptr;
     Colours colours;
+    std::string font_file;   // the unit's font for street names
+    std::function<void(const std::string&)> log;
 };
 State g;
 
@@ -200,6 +216,22 @@ struct Frame {
         float dx = static_cast<float>((lon - clon) * kx), dy = static_cast<float>(-(lat - clat) * kMPerDeg);
         return D2D1::Matrix3x2F::Translation(dx, dy) * D2D1::Matrix3x2F::Scale(static_cast<float>(1 / mpp), static_cast<float>(1 / mpp)) *
                D2D1::Matrix3x2F::Rotation(rot) * D2D1::Matrix3x2F::Translation(ax, ay);
+    }
+    // a point's flat view pixel (no tilt)
+    D2D1_POINT_2F flat(double lon, double lat) const {
+        return view_of(lon, lat).TransformPoint(D2D1::Point2F(0, 0));
+    }
+    // 2.5D: flat view pixel -> view pixel (false: behind the camera)
+    bool tilted = false;
+    double w = 800, h = 480, D = 1, sn = 0, cs = 1;
+    bool project(D2D1_POINT_2F p, D2D1_POINT_2F& out) const {
+        if (!tilted) { out = p; return true; }
+        double z = (p.y - ay) * sn;
+        if (z >= D * 0.95) return false;
+        double k = D / (D - z);
+        out = D2D1::Point2F(static_cast<float>(w / 2 + (p.x - w / 2) * k),
+                            static_cast<float>(h / 2 + (ay + (p.y - ay) * cs - h / 2) * k));
+        return true;
     }
     void set_box(double reach_m) {
         double dlat = reach_m / kMPerDeg, dlon = reach_m / kx;
@@ -220,6 +252,9 @@ private:
     void render();
     void draw_view(ID2D1DeviceContext* dc, const ViewState& v, RECT screen, int64_t& budget);
     void draw_map(ID2D1DeviceContext* t, const Frame& f, const D2D1::Matrix3x2F& place, int64_t& budget);
+    void draw_labels(ID2D1DeviceContext* dc, const Frame& f, float x0, float y0);
+    void init_text();
+    const std::string& name_of(int64_t record);
     GeometryP geometry(int layer, int64_t id, int64_t& budget);
     FeaGeometryP fea_geometry(int layer, int ix, int iy, int64_t& budget);
     void draw_features(ID2D1DeviceContext* t, const Frame& f, const D2D1::Matrix3x2F& place, ID2D1SolidColorBrush* brush, int64_t& budget);
@@ -237,6 +272,10 @@ private:
     uint64_t route_version_ = ~0ull;
     double route_lon0_ = 0, route_lat0_ = 0;
     bool more_ = false;   // tiles left to load: draw again soon
+    IDWriteFactory5* dwrite_ = nullptr;
+    IDWriteTextFormat* street_format_ = nullptr;
+    std::map<int64_t, std::string> names_;            // eeu.rd record -> name
+    std::vector<GeometryP> frame_tiles_;              // the tiles drawn in this view (their named segments)
     int64_t fea_budget_ = 0;
     ID2D1BitmapRenderTarget* flat_ = nullptr;   // 2.5D: the flat map before the projection
     ID2D1DeviceContext* flat_dc_ = nullptr;
@@ -303,6 +342,7 @@ void Renderer::run() {
         D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND, 10.0f,
         D2D1_DASH_STYLE_SOLID, 0.0f, D2D1_STROKE_TRANSFORM_TYPE_FIXED);   // widths in pixels at any zoom
     factory_->CreateStrokeStyle(sp, nullptr, 0, &stroke_);
+    init_text();
     auto last = std::chrono::steady_clock::now() - std::chrono::seconds(1);
     for (;;) {
         MsgWaitForMultipleObjects(0, nullptr, FALSE, 50, QS_ALLINPUT);
@@ -359,6 +399,12 @@ GeometryP Renderer::geometry(int layer, int64_t id, int64_t& budget) {
             geo->path[c]->Open(&sink[c]);
         }
         std::vector<Pt> pts = t->points(i);
+        if (static_cast<size_t>(i) < t->road_id.size() && t->road_id[static_cast<size_t>(i)] >= 0 && c != kFerry) {
+            const Pt& mid = pts[pts.size() / 2];
+            double len = 0;
+            for (size_t k = 1; k < pts.size(); ++k) len += dist_m(pts[k - 1], pts[k]);
+            geo->named.push_back({t->road_id[static_cast<size_t>(i)], c, mid.lon, mid.lat, len});
+        }
         auto pt = [&](const Pt& p) {
             return D2D1::Point2F(static_cast<float>((p.lon - geo->lon0) * kx), static_cast<float>(-(p.lat - geo->lat0) * ky));
         };
@@ -549,6 +595,7 @@ void Renderer::draw_map(ID2D1DeviceContext* t, const Frame& f, const D2D1::Matri
         GeometryP geo = geometry(f.layer, id, budget);
         if (geo) tiles.push_back(geo);
     }
+    frame_tiles_ = tiles;
     // widths (pixels) by design class: detailed layers wider
     static const float kWide[kDesignClasses + 1] = {9, 8, 7, 5, 3, 3};
     static const float kNarrow[kDesignClasses + 1] = {5, 4, 3, 2, 1.5f, 2};
@@ -572,6 +619,117 @@ void Renderer::draw_map(ID2D1DeviceContext* t, const Frame& f, const D2D1::Matri
     }
     t->SetTransform(D2D1::Matrix3x2F::Identity());
     release(brush);
+}
+
+// The unit's font for street names (font 2, "named road", in maplabel.cfg): its own
+// VW Thesis TrueType file from the firmware, through DirectWrite.
+void Renderer::init_text() {
+    DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory5), reinterpret_cast<IUnknown**>(&dwrite_));
+    if (!dwrite_) return;
+    IDWriteFontCollection1* collection = nullptr;
+    std::wstring family = L"Segoe UI";
+    if (!g.font_file.empty()) {
+        IDWriteFontSetBuilder1* builder = nullptr;
+        IDWriteFontFile* file = nullptr;
+        dwrite_->CreateFontSetBuilder(&builder);
+        std::wstring wpath(g.font_file.begin(), g.font_file.end());
+        if (builder && SUCCEEDED(dwrite_->CreateFontFileReference(wpath.c_str(), nullptr, &file)) && SUCCEEDED(builder->AddFontFile(file))) {
+            IDWriteFontSet* set = nullptr;
+            builder->CreateFontSet(&set);
+            if (set) dwrite_->CreateFontCollectionFromFontSet(set, &collection);
+            release(set);
+        }
+        release(file);
+        release(builder);
+        if (collection && collection->GetFontFamilyCount() > 0) {
+            IDWriteFontFamily* fam = nullptr;
+            IDWriteLocalizedStrings* names = nullptr;
+            collection->GetFontFamily(0, &fam);
+            if (fam) fam->GetFamilyNames(&names);
+            if (names) {
+                UINT32 len = 0;
+                names->GetStringLength(0, &len);
+                family.assign(len, L'\0');
+                std::vector<wchar_t> buf(len + 1);
+                names->GetString(0, buf.data(), len + 1);
+                family.assign(buf.data(), len);
+            }
+            release(names);
+            release(fam);
+        }
+    }
+    HRESULT hr = dwrite_->CreateTextFormat(family.c_str(), collection, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+                                           DWRITE_FONT_STRETCH_NORMAL, kStreetFontPx, L"en-gb", &street_format_);
+    if (g.log) {
+        std::string fam(family.begin(), family.end());
+        g.log("map: street names in \"" + fam + "\" from " + (g.font_file.empty() ? std::string("the system") : g.font_file) +
+              (SUCCEEDED(hr) ? "" : " (text format failed)"));
+    }
+    release(collection);
+}
+
+const std::string& Renderer::name_of(int64_t record) {
+    auto it = names_.find(record);
+    if (it != names_.end()) return it->second;
+    if (names_.size() > 200000) names_.clear();
+    return names_[record] = g.net->road_name(record);
+}
+
+// Street names at the detailed zoom steps (mp0): one label per name, on its longest stretch in
+// view, major roads first; upright, not overlapping, black with a white halo.
+void Renderer::draw_labels(ID2D1DeviceContext* dc, const Frame& f, float x0, float y0) {
+    if (!street_format_ || f.denominator > kLabelMaxScale) return;
+    struct Cand { const std::string* name; int cls; double length; D2D1_POINT_2F at; };
+    std::map<std::string, Cand> best;
+    for (const GeometryP& geo : frame_tiles_)
+        for (const NamedSegment& ns : geo->named) {
+            const std::string& name = name_of(ns.record);
+            if (name.empty()) continue;
+            D2D1_POINT_2F p;
+            if (!f.project(f.flat(ns.lon, ns.lat), p)) continue;
+            if (p.x < 0 || p.y < 0 || p.x > f.w || p.y > f.h) continue;
+            auto it = best.find(name);
+            if (it == best.end() || ns.cls < it->second.cls || (ns.cls == it->second.cls && ns.length > it->second.length))
+                best[name] = {&name_of(ns.record), ns.cls, ns.length, p};
+        }
+    std::vector<Cand> cands;
+    for (auto& kv : best) cands.push_back(kv.second);
+    std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) {
+        return a.cls != b.cls ? a.cls < b.cls : a.length > b.length;
+    });
+    ID2D1SolidColorBrush* ink = nullptr;
+    ID2D1SolidColorBrush* halo = nullptr;
+    dc->CreateSolidColorBrush(g.colours.street_text, &ink);
+    dc->CreateSolidColorBrush(g.colours.halo, &halo);
+    std::vector<D2D1_RECT_F> placed;
+    dc->SetTransform(D2D1::Matrix3x2F::Identity());
+    for (const Cand& c : cands) {
+        if (static_cast<int>(placed.size()) >= kMaxLabels) break;
+        int n = MultiByteToWideChar(CP_UTF8, 0, c.name->c_str(), -1, nullptr, 0);
+        std::wstring text(static_cast<size_t>(std::max(n - 1, 0)), L'\0');
+        if (n > 1) MultiByteToWideChar(CP_UTF8, 0, c.name->c_str(), -1, &text[0], n);
+        IDWriteTextLayout* layout = nullptr;
+        dwrite_->CreateTextLayout(text.c_str(), static_cast<UINT32>(text.size()), street_format_, 600.0f, 40.0f, &layout);
+        if (!layout) continue;
+        DWRITE_TEXT_METRICS m;
+        layout->GetMetrics(&m);
+        D2D1_RECT_F r = D2D1::RectF(x0 + c.at.x - m.width / 2 - 3, y0 + c.at.y - m.height / 2 - 1,
+                                    x0 + c.at.x + m.width / 2 + 3, y0 + c.at.y + m.height / 2 + 1);
+        bool clash = r.left < x0 || r.top < y0 || r.right > x0 + f.w || r.bottom > y0 + f.h;
+        for (const D2D1_RECT_F& q : placed)
+            clash = clash || !(r.right < q.left || q.right < r.left || r.bottom < q.top || q.bottom < r.top);
+        if (!clash) {
+            placed.push_back(r);
+            D2D1_POINT_2F o = D2D1::Point2F(r.left + 3, r.top + 1);
+            for (int dx = -1; dx <= 1; ++dx)
+                for (int dy = -1; dy <= 1; ++dy)
+                    if (dx || dy) dc->DrawTextLayout(D2D1::Point2F(o.x + dx, o.y + dy), layout, halo);
+            dc->DrawTextLayout(o, layout, ink);
+        }
+        release(layout);
+    }
+    release(ink);
+    release(halo);
 }
 
 void Renderer::draw_view(ID2D1DeviceContext* dc, const ViewState& v, RECT screen, int64_t& budget) {
@@ -598,6 +756,8 @@ void Renderer::draw_view(ID2D1DeviceContext* dc, const ViewState& v, RECT screen
     f.ay = v.follow && v.car_y >= 0 ? static_cast<float>(v.car_y) : h / 2;
     f.rot = v.north_up ? 0.0f : static_cast<float>(-heading);
     f.kx = kMPerDeg * std::cos(f.clat * kPi / 180);
+    f.w = w;
+    f.h = h;
 
     dc->PushAxisAlignedClip(D2D1::RectF(x0, y0, x0 + w, y0 + h), D2D1_ANTIALIAS_MODE_ALIASED);
     ID2D1SolidColorBrush* brush = nullptr;
@@ -616,6 +776,12 @@ void Renderer::draw_view(ID2D1DeviceContext* dc, const ViewState& v, RECT screen
         // through the projection.
         const double t = kTilt * kPi / 180, sn = std::sin(t), cs = std::cos(t);
         const double D = (h / 2.0) / std::tan(kFovY / 2 * kPi / 180);
+        f.tilted = true;
+        f.w = w;
+        f.h = h;
+        f.D = D;
+        f.sn = sn;
+        f.cs = cs;
         // the far edge: the top of the view, or far ahead if the horizon shows
         double den = cs * D + (0 - h / 2.0) * sn;
         double far_y = den > 1e-6 ? f.ay + D * (0 - f.ay) / den : f.ay - kFarViews * h;
@@ -662,6 +828,8 @@ void Renderer::draw_view(ID2D1DeviceContext* dc, const ViewState& v, RECT screen
         }
     }
 
+    draw_labels(dc, f, x0, y0);
+
     // the car: an arrow along its heading, at the anchor (flattened on the tilted plane)
     const float squash = v.perspective ? static_cast<float>(std::cos(kTilt * kPi / 180) * 0.5 + 0.5) : 1.0f;
     dc->SetTransform(D2D1::Matrix3x2F::Rotation(static_cast<float>(heading) + f.rot) * D2D1::Matrix3x2F::Scale(1.0f, squash) *
@@ -689,10 +857,19 @@ void Renderer::draw_view(ID2D1DeviceContext* dc, const ViewState& v, RECT screen
 
 }  // namespace
 
-void MapLayer::start(RoadNet* net, const FeaFile* fea, const std::string& map_config) {
+void MapLayer::start(RoadNet* net, const FeaFile* fea, const std::string& map_config, std::function<void(const std::string&)> log) {
     g.net = net;
+    g.log = log;
     g.fea = fea;
-    if (!map_config.empty()) read_colours(map_config, g.colours);
+    if (!map_config.empty()) {
+        read_colours(map_config, g.colours);
+        // the firmware's fonts: .../tffs0/data/map/mapconfig_day.xml -> .../tffs0/lib/sys/fonts/
+        size_t k = map_config.find("tffs0");
+        if (k != std::string::npos) {
+            std::string font = map_config.substr(0, k) + "tffs0\\lib\\sys\\fonts\\VWThesisSansCaps.ttf";
+            if (GetFileAttributesA(font.c_str()) != INVALID_FILE_ATTRIBUTES) g.font_file = font;
+        }
+    }
     std::thread([] { Renderer().run(); }).detach();
 }
 
