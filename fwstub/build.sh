@@ -9,6 +9,7 @@ javac -nowarn -d out_replace $(find src/replace -name '*.java')
 (cd out_replace && find . -name '*.class') | while read c; do
   c=${c#./}; mkdir -p "out/fwstub/replace/$(dirname "$c")"; cp "out_replace/$c" "out/fwstub/replace/${c%.class}.bin"
 done
+mkdir -p out/fwstub && cp res/bezel_photo.png out/fwstub/   # the unit's front (Bezel)
 jar cfm fwstub.jar MANIFEST.MF -C out .
 cp fwstub.jar ../firmware_re/sandbox/fwstub.jar
 echo built fwstub.jar

@@ -10,6 +10,7 @@ public class W {
   [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
   [DllImport("user32.dll")] public static extern int GetClassName(IntPtr h, StringBuilder s, int n);
   [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h, IntPtr dc, uint flags);
+  [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr h, int attr, out RECT r, int size);
   [StructLayout(LayoutKind.Sequential)] public struct RECT { public int L, T, R, B; }
   public static List<IntPtr> Of(uint pid) {
     var l = new List<IntPtr>();
@@ -31,6 +32,14 @@ foreach ($h in [W]::Of([uint32]$ProcId)) {
     $f = Join-Path $OutDir ("fw_window_$i.png"); $bmp.Save($f); "  saved $f"; $i++
     # the unit's screen: the visible 800x480 window
     if ([W]::IsWindowVisible($h) -and $w -eq 800 -and $hh -eq 480) { $bmp.Save((Join-Path $OutDir "screen.png")) }
+    # the unit's front (the bezel frame with the screen over it): as shown on the desktop
+    if ([W]::IsWindowVisible($h) -and $w -gt 1000) {
+      $v = New-Object W+RECT; [void][W]::DwmGetWindowAttribute($h, 9, [ref]$v, 16)   # the visible frame
+      $vw = $v.R - $v.L; $vh = $v.B - $v.T
+      $f = New-Object System.Drawing.Bitmap $vw, $vh; $fg = [System.Drawing.Graphics]::FromImage($f)
+      $fg.CopyFromScreen($v.L, $v.T, 0, 0, (New-Object System.Drawing.Size $vw, $vh)); $fg.Dispose()
+      $f.Save((Join-Path $OutDir "front.png")); $f.Dispose()
+    }
     $bmp.Dispose()
   }
 }

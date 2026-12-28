@@ -673,6 +673,11 @@ void guidance_began(RouteP r) {
     }).detach();
 }
 
+// --- map views ------------------------------------------------------------------------------
+
+std::mutex g_views_mutex;
+std::map<int32_t, int64_t> g_view_scale;   // view handle -> its zoom level (the HMI's scale index)
+
 // --- handlers ---------------------------------------------------------------------------------
 
 struct Request {
@@ -842,6 +847,19 @@ const std::map<std::string, Handler>& handlers() {
                  d.push_back(O("PlaceDescriptor", {{"spellable", B(true)},
                                                    {"attributes", O("PlaceAttribute", {{"type", E(t)}, {"subtype", E(subtype_of(t))}})}}));
              return O("GetPossiblePlaceTypesRsp", {{"result", A(d)}});
+         }},
+        // map views: the zoom level the HMI sets (knob, buttons) is the view's
+        {"SetScaleReq",
+         [](const Request& r) {
+             std::lock_guard<std::mutex> lock(g_views_mutex);
+             int64_t scale = g_view_scale[r.handle] = r.fields.int_of("scale");
+             return O("IntResultRsp", {{"result", I(scale)}});
+         }},
+        {"GetScaleReq",
+         [](const Request& r) {
+             std::lock_guard<std::mutex> lock(g_views_mutex);
+             auto it = g_view_scale.find(r.handle);
+             return O("IntResultRsp", {{"result", I(it == g_view_scale.end() ? 8 : it->second)}});
          }},
         // the location manager: locations from the speller are already complete
         {"NormalizeLocationReq",

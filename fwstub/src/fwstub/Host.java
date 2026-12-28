@@ -40,6 +40,7 @@ public class Host implements Function<Object[], Object> {
             IPC.add(Host::triggerMessage);
             keyInput();                               // hard keys from the key file
             touchInput();                             // touches from the touch file
+            Bezel.show();                             // the unit's front: the screen in the bezel photo, its buttons and knobs
         }, "fwstub host: car");
         t.setDaemon(true);
         t.start();
@@ -185,6 +186,58 @@ public class Host implements Function<Object[], Object> {
         }
     }
 
+    /** The firmware's key entry, vdo.rns.uii.eventdisp.EventDispatchService (an OSGi service). */
+    static volatile Object eventService;
+
+    static synchronized Object eventService() throws Exception {
+        if (eventService == null) {
+            Class<?> lax = Class.forName("vdo.fwa.impl.jlax.LAXAdaptor", true, firmware);
+            java.lang.reflect.Method gbc = lax.getDeclaredMethod("getBundleContext");
+            gbc.setAccessible(true);
+            Object ctx = gbc.invoke(null);
+            Class<?> bc = Class.forName("org.osgi.framework.BundleContext", true, firmware);
+            Object ref = bc.getMethod("getServiceReference", String.class).invoke(ctx, "vdo.rns.uii.eventdisp.EventDispatchService");
+            if (ref == null) return null;
+            eventService = bc.getMethod("getService", Class.forName("org.osgi.framework.ServiceReference", true, firmware)).invoke(ctx, ref);
+        }
+        return eventService;
+    }
+
+    /** Hard-key events go out in order on one thread (not the AWT thread). */
+    static final ExecutorService KEYS = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "fwstub host: hard keys");
+        t.setDaemon(true);
+        return t;
+    });
+
+    /** A hard-key event, e.g. HK_Navi_Pressed: EventDispatchService.handleHKey(). */
+    static void hardKey(String name) {
+        KEYS.execute(() -> {
+            try {
+                Object svc = eventService();
+                svc.getClass().getMethod("handleHKey", String.class).invoke(svc, name);
+                Agent.note("host: key", name);
+            } catch (Throwable x) {
+                Agent.note("host: key " + name, "failed: " + x);
+            }
+        });
+    }
+
+    /** A knob event: the left knob (volume: Volume_Left / _Right / _Enter) or the right
+     *  knob (DDS_Left / _Right / _Enter), `steps` detents: sendHKRotaryLeft / Right(). */
+    static void rotary(boolean right, String name, int steps) {
+        KEYS.execute(() -> {
+            try {
+                Object svc = eventService();
+                svc.getClass().getMethod(right ? "sendHKRotaryRight" : "sendHKRotaryLeft", String.class, int.class)
+                   .invoke(svc, name, steps);
+                Agent.note("host: knob", name + " x" + steps);
+            } catch (Throwable x) {
+                Agent.note("host: knob " + name, "failed: " + x);
+            }
+        });
+    }
+
     /**
      * Hard keys: each line of the key file (fwstub.keys, default /keys.txt on the sandbox
      * drive), e.g. HK_Setup_Pressed, goes to the firmware's key entry
@@ -193,8 +246,6 @@ public class Host implements Function<Object[], Object> {
     static void keyInput() {
         Thread t = new Thread(() -> {
             java.nio.file.Path file = java.nio.file.Paths.get(System.getProperty("fwstub.keys", "/keys.txt"));
-            Object svc = null;
-            java.lang.reflect.Method handle = null;
             while (true) {
                 sleep(500);
                 try {
@@ -202,22 +253,8 @@ public class Host implements Function<Object[], Object> {
                     List<String> lines = java.nio.file.Files.readAllLines(file);
                     if (lines.isEmpty()) continue;
                     java.nio.file.Files.write(file, new byte[0]);
-                    if (svc == null) {
-                        Class<?> lax = Class.forName("vdo.fwa.impl.jlax.LAXAdaptor", true, firmware);
-                        java.lang.reflect.Method gbc = lax.getDeclaredMethod("getBundleContext");
-                        gbc.setAccessible(true);
-                        Object ctx = gbc.invoke(null);
-                        Class<?> bc = Class.forName("org.osgi.framework.BundleContext", true, firmware);
-                        Object ref = bc.getMethod("getServiceReference", String.class).invoke(ctx, "vdo.rns.uii.eventdisp.EventDispatchService");
-                        svc = bc.getMethod("getService", Class.forName("org.osgi.framework.ServiceReference", true, firmware)).invoke(ctx, ref);
-                        handle = svc.getClass().getMethod("handleHKey", String.class);
-                    }
-                    for (String k : lines) {
-                        k = k.trim();
-                        if (k.isEmpty()) continue;
-                        handle.invoke(svc, k);
-                        Agent.note("host: key", k);
-                    }
+                    for (String k : lines)
+                        if (!k.isBlank()) hardKey(k.trim());
                 } catch (Throwable x) {
                     Agent.note("host: key input", "failed: " + x);
                 }
@@ -229,7 +266,9 @@ public class Host implements Function<Object[], Object> {
 
     /**
      * Touches: each line "x y" of the touch file (fwstub.touch, default /touch.txt on the
-     * sandbox drive) is a tap at that point of the 800x480 screen: mouse pressed, released
+     * sandbox drive) is a tap at that point of the 800x480 screen ("front x y [ms]": a
+     * click on the bezel photo, in its pixels, held ms; "wheel x y n": n wheel steps
+     * there, negative = up / clockwise): mouse pressed, released
      * and clicked posted to the screen window's event queue (AWT hands them to the widget
      * under the point, as for the unit's touch screen). The file is emptied after reading.
      */
@@ -245,6 +284,13 @@ public class Host implements Function<Object[], Object> {
                     java.nio.file.Files.write(file, new byte[0]);
                     for (String line : lines) {
                         String[] p = line.trim().split("[\\s,]+");
+                        if (p.length >= 3 && (p[0].equals("front") || p[0].equals("wheel"))) {   // the bezel, photo pixels
+                            int x = Integer.parseInt(p[1]), y = Integer.parseInt(p[2]);
+                            if (p[0].equals("front")) Bezel.click(x, y, p.length > 3 ? Long.parseLong(p[3]) : 120, 0);
+                            else Bezel.click(x, y, 0, p.length > 3 ? Integer.parseInt(p[3]) : 1);
+                            sleep(300);
+                            continue;
+                        }
                         if (p.length < 2) continue;
                         tap(Integer.parseInt(p[0]), Integer.parseInt(p[1]));
                         sleep(300);
