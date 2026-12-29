@@ -148,6 +148,13 @@ public class Agent implements ClassFileTransformer {
                     final boolean noPresets = name.equals("vdo/app/mmp/cus/LumCore") && mname.equals("restorePresets")
                                               && desc.equals("(Ljava/lang/String;)V") && version < 50;
                     if (noPresets) changed[0] = true;
+                    // The phonebook's store (CPBRegisterStorage) keeps the registry node it got first;
+                    // the registry's run-up reloads the registry and closes that tree, and every later
+                    // write of the phonebook's state failed ("The properties tree has been closed").
+                    // It asks the registry each time.
+                    final boolean freshPbNode = name.equals("vdo/s2i/pim/pbook/impl/mostbap/nvr/CPBRegisterStorage")
+                                                && mname.equals("getPBRegRegNode");
+                    if (freshPbNode) changed[0] = true;
                     // The parking screen's car (VWGUICanvasOPS360) follows the parking state only
                     // through change notices. Here its screen is made when it first opens, after the
                     // notice that opened it, so the car stayed hidden the first time. Given its control,
@@ -184,6 +191,11 @@ public class Agent implements ClassFileTransformer {
                         @Override
                         public void visitCode() {
                             super.visitCode();
+                            if (freshPbNode) {   // this.m_regNode = null;
+                                super.visitVarInsn(Opcodes.ALOAD, 0);
+                                super.visitInsn(Opcodes.ACONST_NULL);
+                                super.visitFieldInsn(Opcodes.PUTFIELD, name, "m_regNode", "Lvdo/bsl/svc/reg/RegistryNode;");
+                            }
                             if (noPresets) {   // if (this.m_presetHandler == null) return;
                                 jdk.internal.org.objectweb.asm.Label go = new jdk.internal.org.objectweb.asm.Label();
                                 super.visitVarInsn(Opcodes.ALOAD, 0);

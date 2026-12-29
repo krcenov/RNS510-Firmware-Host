@@ -59,6 +59,15 @@ if(WIN32)
   endif()
 endif()
 
+# the car's phone box on the PC's Bluetooth: the hands-free and phonebook profiles to the user's phone
+if(WIN32)
+  add_executable(phoneserver src/phoneserver/phoneserver.cpp)
+  target_link_libraries(phoneserver PRIVATE ws2_32 bthprops)
+  if(MSVC)
+    target_compile_options(phoneserver PRIVATE /O2 /utf-8 /W3 /EHsc)
+  endif()
+endif()
+
 # the launcher (rns510host.exe): firmware disc + map disc -> sandbox, navserver, the firmware
 if(WIN32)
   add_executable(rns510host WIN32 src/launcher/launcher.cpp src/launcher/frg.cpp src/navserver/disc.cpp

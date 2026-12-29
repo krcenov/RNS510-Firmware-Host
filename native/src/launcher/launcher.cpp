@@ -60,7 +60,7 @@ std::wstring g_sandbox, g_drive;   // for clean_up(): the sandbox, and the drive
 // The run's traces: its pid files, and the drive letter if mapped here (children end with the job).
 void clean_up() {
     if (!g_sandbox.empty())
-        for (const wchar_t* f : {L"\\launcher.pid", L"\\navserver.pid", L"\\jvm.pid"})
+        for (const wchar_t* f : {L"\\launcher.pid", L"\\navserver.pid", L"\\mediaserver.pid", L"\\phoneserver.pid", L"\\jvm.pid"})
             DeleteFileW((g_sandbox + f).c_str());
     if (!g_drive.empty())
         DefineDosDeviceW(DDD_REMOVE_DEFINITION | DDD_EXACT_MATCH_ON_REMOVE, g_drive.c_str(), g_sandbox.c_str());
@@ -831,6 +831,13 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
                          sandbox + L"\\mediaserver.out", &media_pid);
     write_pid(sandbox + L"\\mediaserver.pid", media_pid);
 
+    // the car's phone box on the PC's Bluetooth (fwstub.Phone)
+    DWORD phone_pid = 0;
+    DeleteFileW((sandbox + L"\\phoneserver.log").c_str());
+    HANDLE phone = start(app + L"\\phoneserver.exe", {R + L"phoneserver.log", L"4740"}, app,
+                         sandbox + L"\\phoneserver.out", &phone_pid);
+    write_pid(sandbox + L"\\phoneserver.pid", phone_pid);
+
     // the firmware's Java application, as the unit starts it (R:\ = the unit's root)
     std::wstring cp;
     for (const char* j : kClassPath)
@@ -867,8 +874,10 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     say("firmware exited (%lu)", code);
     TerminateProcess(nav, 0);
     TerminateProcess(media, 0);
+    TerminateProcess(phone, 0);
     WaitForSingleObject(nav, 5000);
     WaitForSingleObject(media, 5000);
+    WaitForSingleObject(phone, 5000);
     clean_up();
     ReleaseMutex(single);
     return static_cast<int>(code);

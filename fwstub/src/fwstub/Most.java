@@ -106,6 +106,7 @@ final class Most {
     static boolean send(int dev, int fblock, int inst, int fkt, int op, byte[] data) {
         if (fblock == BEEPER && inst == BEEPER_INST) return beep(dev, fkt, op, data);
         if (Car.handles(fblock, inst)) return Car.send(dev, fblock, inst, fkt, op, data);   // the car's control units
+        if (Phone.handles(fblock, inst)) return Phone.send(dev, fblock, inst, fkt, op, data);   // the phone box
         if (fblock == BAP_AMP && inst == BAP_AMP_INST) return bapAmp(dev, fkt, op, data);
         if (fblock == CD_PLAYER && inst == CD_INST) {   // the CD player: played by mediaserver
             cdDevice = dev;
@@ -275,11 +276,12 @@ final class Most {
                 boolean beeper = fb[0] == BEEPER && fb[1] == BEEPER_INST;
                 boolean cd = fb[0] == CD_PLAYER && fb[1] == CD_INST
                              || fb[0] == BAP_AMP && fb[1] == BAP_AMP_INST && "dynaudio".equals(HostMenu.SETTINGS.getProperty("amp"));
-                if (!amp && !dvd && !beeper && !cd && !Car.handles(fb[0], fb[1])) continue;
+                if (!amp && !dvd && !beeper && !cd && !Car.handles(fb[0], fb[1]) && !Phone.handles(fb[0], fb[1])) continue;
                 status.invoke(null, (byte) fb[0], (byte) fb[1], true, (short) 1);
                 up.add(Integer.toHexString(fb[0]) + "." + Integer.toHexString(fb[1]));
             }
             Agent.note("host: MOST", "network up; function blocks available: " + up);
+            Phone.start();
         } catch (Throwable t) {
             Throwable c = t instanceof java.lang.reflect.InvocationTargetException ? t.getCause() : t;
             Agent.note("host: MOST", "failed: " + c);

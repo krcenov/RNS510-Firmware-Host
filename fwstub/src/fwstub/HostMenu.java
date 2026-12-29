@@ -338,6 +338,14 @@ final class HostMenu {
         amps.add(choice(ampMenu, amps, "Dynaudio (external)", "amp", "dynaudio", () -> Agent.note("host: amplifier", "Dynaudio (from the next start)")));
         if (SETTINGS.getProperty("amp") == null) amps.get(0).setState(true);
         coding.add(ampMenu);
+        CheckboxMenuItem phone = new CheckboxMenuItem("Phone box (UHV Premium, the PC's Bluetooth)", "yes".equals(SETTINGS.getProperty("phone")));
+        phone.addItemListener(e -> {
+            boolean on = e.getStateChange() == ItemEvent.SELECTED;
+            SETTINGS.setProperty("phone", on ? "yes" : "no");
+            save();
+            Agent.note("host: phone box", (on ? "fitted" : "removed") + " (from the next start)");
+        });
+        coding.add(phone);
         bar.add(coding);
 
         Menu car = new Menu("Car");
@@ -453,6 +461,7 @@ final class HostMenu {
         media.add(videoChoice("TV picture", "tvsource", false));
         media.add(videoChoice("AUX picture", "auxsource", false));
         bar.add(media);
+        bar.add(PhoneMenu.create());
         return bar;
     }
 
