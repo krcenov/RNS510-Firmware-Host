@@ -569,6 +569,85 @@ Options parse(int argc, wchar_t** argv) {
     return o;
 }
 
+// The unit's voice prompts (the navigation's spoken guidance), from the map disc as a map
+// update installs them: speech/SpeechRes.xml names per language a zip in speech/parts whose
+// entries are paths under the unit's /tffs0 (data/speech/uvo/<lang>/.../vsi.img and the
+// speech synthesiser's data). Unpacked once per sandbox (speech.id records the disc).
+bool unzip_into(const nav::Bytes& z, const std::wstring& root, int& files) {
+    auto u16 = [&](size_t i) { return static_cast<uint32_t>(z.data[i] | (z.data[i + 1] << 8)); };
+    auto u32 = [&](size_t i) { return u16(i) | (u16(i + 2) << 16); };
+    if (z.size < 22) return false;
+    size_t eocd = z.size - 22;
+    while (eocd > 0 && u32(eocd) != 0x06054b50) eocd--;
+    if (u32(eocd) != 0x06054b50) return false;
+    uint32_t count = u16(eocd + 10), cd = u32(eocd + 16);
+    size_t p = cd;
+    for (uint32_t k = 0; k < count && p + 46 <= z.size && u32(p) == 0x02014b50; k++) {
+        uint32_t method = u16(p + 10), csize = u32(p + 20), usize = u32(p + 24);
+        uint32_t nlen = u16(p + 28), xlen = u16(p + 30), clen = u16(p + 32), local = u32(p + 42);
+        std::string name(reinterpret_cast<const char*>(z.data + p + 46), nlen);
+        p += 46 + nlen + xlen + clen;
+        if (name.empty() || name.back() == '/' || name.find("..") != std::string::npos) continue;
+        if (local + 30 > z.size || u32(local) != 0x04034b50) return false;
+        size_t data = local + 30 + u16(local + 26) + u16(local + 28);
+        if (data + csize > z.size) return false;
+        std::vector<uint8_t> out(usize);
+        if (method == 0) {
+            memcpy(out.data(), z.data + data, usize);
+        } else if (method == 8) {
+            z_stream s{};
+            if (inflateInit2(&s, -15) != Z_OK) return false;
+            s.next_in = const_cast<Bytef*>(z.data + data);
+            s.avail_in = csize;
+            s.next_out = out.data();
+            s.avail_out = usize;
+            int r = inflate(&s, Z_FINISH);
+            inflateEnd(&s);
+            if (r != Z_STREAM_END) return false;
+        } else {
+            continue;
+        }
+        std::wstring path = root + L"\\" + wide(name);
+        for (wchar_t& c : path) if (c == L'/') c = L'\\';
+        if (!write_file(path, out.data(), out.size())) return false;
+        files++;
+    }
+    return true;
+}
+
+void install_voices(const std::wstring& maps, const std::wstring& sandbox) {
+    std::wstring marker = sandbox + L"\\tffs0\\data\\speech\\speech.id";
+    std::string id = utf8(maps) + "\n";
+    if (read_text(marker) == id) return;
+    nav::Disc disc;
+    std::string error;
+    if (!disc.open(utf8(maps), error, nullptr)) {
+        say("voice prompts: map disc: %s", error.c_str());
+        return;
+    }
+    nav::Bytes xml = disc.file("speech/SpeechRes.xml");
+    if (!xml) {
+        say("voice prompts: none on the map disc");
+        return;
+    }
+    g_progress.step(L"Installing the voice prompts from the map disc (once)...");
+    std::string x(reinterpret_cast<const char*>(xml.data), xml.size);
+    std::vector<std::string> parts;
+    for (size_t k = 0; (k = x.find("file=\"", k)) != std::string::npos;) {
+        k += 6;
+        size_t e = x.find('"', k);
+        std::string f = x.substr(k, e - k);
+        if (std::find(parts.begin(), parts.end(), f) == parts.end()) parts.push_back(f);
+    }
+    int files = 0;
+    for (const std::string& f : parts) {
+        nav::Bytes z = disc.file("speech/" + f);
+        if (!z || !unzip_into(z, sandbox + L"\\tffs0", files)) say("voice prompts: can't unpack %s", f.c_str());
+    }
+    say("voice prompts: %zu parts, %d files", parts.size(), files);
+    write_file(marker, id.data(), id.size());
+}
+
 std::wstring full(const std::wstring& p) {
     if (p.empty()) return p;
     wchar_t buf[MAX_PATH * 4];
@@ -635,6 +714,8 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         std::string s = id + "\n";
         write_file(marker, s.data(), s.size());
     }
+
+    install_voices(o.maps, sandbox);   // the navigation's voice prompts, from the map disc
 
     // the multimedia layer's mixer and scheduler files, from an older firmware's image
     std::wstring data = sandbox + L"\\tffs0\\data";

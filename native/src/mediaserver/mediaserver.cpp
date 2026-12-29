@@ -10,6 +10,8 @@
 //                     seek <id> <ms>          the position
 //                     mode <id> <mode> <speed> 0 play, 1/3 forward, 2/4 backward (FilePlayer.MODE_*)
 //                     volume <id> <0..100>
+//                     beep sine <Hz> <ms> | beep chime <curve> <ms> | beepstop   (beep.h)
+//                     uvo ... | uvostop | uvovolume   (voice.h)   most ... | dvd ...   (dvd.h)
 //   from the server   opened <id> <ms>        the file is set; its length
 //                     error <id> <hresult>    it can't be played
 //                     playing <id> | paused <id> | stopped <id> | seeked <id> | mode <id>
@@ -25,7 +27,9 @@
 #include <mfapi.h>
 #include <mfplay.h>
 
+#include "beep.h"
 #include "dvd.h"
+#include "voice.h"
 
 #include <atomic>
 #include <cstdarg>
@@ -263,6 +267,14 @@ DWORD g_player_thread = 0;
 const UINT WM_COMMANDS = WM_APP + 1, WM_CLOSE_ALL = WM_APP + 2;
 
 void command(const std::string& line) {
+    if (beep::command(line)) {   // the amplifier's beeps
+        logf("<- %s\n", line.c_str());
+        return;
+    }
+    if (voice::command(line)) {   // the navigation's voice output
+        logf("<- %s\n", line.c_str());
+        return;
+    }
     if (dvd::command(line)) {   // the DVD player and the video layer
         logf("<- %s\n", line.c_str());
         return;
@@ -317,7 +329,7 @@ void player_thread() {
     MFStartup(MF_VERSION);
     MSG m;
     PeekMessageW(&m, nullptr, WM_USER, WM_USER, PM_NOREMOVE);   // the thread's queue
-    SetTimer(nullptr, 0, 500, nullptr);
+    SetTimer(nullptr, 0, 250, nullptr);
     while (GetMessageW(&m, nullptr, 0, 0) > 0) {
         if (m.hwnd == nullptr && m.message == WM_COMMANDS) {
             std::deque<std::string> todo;
@@ -331,6 +343,7 @@ void player_thread() {
         } else if (m.hwnd == nullptr && m.message == WM_TIMER) {
             for (auto& kv : g_players) kv.second->tick();
             dvd::tick();
+            voice::tick();
         } else {
             TranslateMessage(&m);
             DispatchMessageW(&m);
@@ -338,6 +351,7 @@ void player_thread() {
     }
     close_all();
     dvd::shutdown();
+    voice::shutdown();
     MFShutdown();
     CoUninitialize();
 }
@@ -387,6 +401,7 @@ int main(int argc, char** argv) {
     if (f) g_log = f;
     int port = atoi(argv[2]);
     dvd::init(send_event, [](const char* s) { logf("%s", s); });
+    voice::init(send_event, [](const char* s) { logf("%s", s); });
     std::thread players(player_thread);
     g_player_thread = GetThreadId(players.native_handle());
     WSADATA wsa;

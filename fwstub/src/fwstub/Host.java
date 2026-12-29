@@ -47,6 +47,7 @@ public class Host implements Function<Object[], Object> {
             IPC.add(Host::triggerMessage);
             keyInput();                               // hard keys from the key file
             touchInput();                             // touches from the touch file
+            touchClicks();                            // the touch screen's click (Setup: acoustic touch screen)
             Bezel.show();                             // the unit's front: the screen in the bezel photo, its buttons and knobs
             sleep(5000);
             lifecycleRunUp(true);                     // the lazy services, once the HMI is up (the SD card's content scan)
@@ -91,7 +92,10 @@ public class Host implements Function<Object[], Object> {
             for (Map.Entry<Integer, String> e : ids.entrySet()) {
                 // the amplifier coding: after the registry's run-up (it reloads the registry) and
                 // before the audio device's, which reads it
-                if (e.getValue().equals("vdo.svc.mm.dev.audio")) HostMenu.audioCoding();
+                if (e.getValue().equals("vdo.svc.mm.dev.audio")) {
+                    HostMenu.audioCoding();
+                    HostMenu.cameraCoding();          // ... and the camera's, before the parking application reads it
+                }
                 boolean[] done = {false};
                 Thread t = new Thread(() -> {
                     try {
@@ -217,26 +221,25 @@ public class Host implements Function<Object[], Object> {
      * the multimedia layer's presentation space configuration of the same name (configuration
      * admin, factory MEXICO_MULTIMEDIA: NAME, DATASOURCE). The firmware's registry has the ids
      * of some sources (DAB, MDI, the phone, AV) but not of the ones that depend on the unit's
-     * hardware -- the tuner (FM, AM, RadioTP), the drive (CD, DVD: left out, see DRIVE_SOURCES; MP3),
- * TV, the camera, Aux;
+     * hardware -- the tuner (FM, AM, RadioTP), the drive (CD, DVD, MP3), TV, the camera, Aux;
      * on the unit those come from outside the Java application. Without them those sources are
      * never created (the radio has no radio source, and none of its controls). This fills each
      * missing id from the configuration named after the source and saves the registry: the media
      * player reads its sources while the firmware starts, so they take effect from the next start.
      */
-    /** Sources played from the disc drive alone (CD audio): no player for them on the host
-     *  yet, so they keep no id here. */
-    static final java.util.Set<String> DRIVE_SOURCES = java.util.Set.of("CDPlayer");
-
     /** The drives a source plays from (keys DriveID, DriveID2, ...; the media player builds
      *  a drive wrapper for each, and MP3's source object needs them), as firmware 2680's
      *  registry has them: MP3 files from the disc, the SD card and the hard disk; the CD
-     *  changer on the MOST bus; DVD video from the disc drive (the source manager's autoplay, which starts the card's music
-     *  when it is put in, is made only once the changer's source exists, changer or not). */
+     *  changer on the MOST bus; CD audio and DVD video from the disc drive (the source manager's autoplay, which starts the
+     *  card's music when it is put in, is made only once the changer's source exists, changer or not). */
     static final java.util.Map<String, String[]> SOURCE_DRIVES = java.util.Map.of(
         "MP3", new String[]{"Internal.Drive.DVD", "Internal.Drive.SD", "Internal.Drive.HD"},
         "CDCPlayer", new String[]{"Internal.Drive.CDC"},
+        "CDPlayer", new String[]{"Internal.Drive.DVD"},
         "DVDVideo", new String[]{"Internal.Drive.DVD"});
+
+    /** Sources whose configuration has another name: the rear-view camera's is RVCPS. */
+    static final java.util.Map<String, String> SOURCE_CONFIGS = java.util.Map.of("RVCVideo", "RVCPS");
 
     static void mediaSourceIds() {
         try {
@@ -259,7 +262,6 @@ public class Host implements Function<Object[], Object> {
             String[] names = (String[]) rn.getMethod("childrenNames").invoke(sources);
             java.util.List<String> written = new java.util.ArrayList<>(), unknown = new java.util.ArrayList<>();
             for (String name : names == null ? new String[0] : names) {
-                if (DRIVE_SOURCES.contains(name)) continue;
                 Object node = rn.getMethod("getNode", String.class).invoke(sources, name);
                 String[] drives = SOURCE_DRIVES.get(name);
                 for (int i = 0; drives != null && i < drives.length; i++) {
@@ -273,7 +275,7 @@ public class Host implements Function<Object[], Object> {
                 if (id != null) continue;
                 // the configuration named after the source: the name itself, or with the
                 // firmware's suffixes (MDI: MDIps, DAB: DABPS, FM: FMaps), as the ids it has show
-                String ds = null;
+                String ds = SOURCE_CONFIGS.containsKey(name) ? source.get(SOURCE_CONFIGS.get(name)) : null;
                 for (String suffix : new String[]{"", "ps", "aps", "PS"})
                     if (ds == null) ds = source.get(name + suffix);
                 if (ds == null) { unknown.add(name); continue; }
@@ -549,6 +551,33 @@ public class Host implements Function<Object[], Object> {
         t.start();
     }
 
+    /**
+     * The unit's touch screen clicks when touched (the amplifier's beep, made by the hardware)
+     * while the setting "acoustic touch screen" is on: the firmware keeps it in the registry
+     * (/system/uiset BeepOnClick, read at each touch). The click: mediaserver's VW click.
+     */
+    static void touchClicks() {
+        java.awt.Toolkit.getDefaultToolkit().addAWTEventListener(e -> {
+            if (e.getID() != java.awt.event.MouseEvent.MOUSE_PRESSED) return;
+            Object src = e.getSource();
+            java.awt.Window w = src instanceof java.awt.Window ? (java.awt.Window) src
+                              : src instanceof java.awt.Component ? javax.swing.SwingUtilities.getWindowAncestor((java.awt.Component) src) : null;
+            if (w == null || w != Bezel.screen) return;
+            if (beepOnClick()) Playback.send("beep chime 9 30");
+        }, java.awt.AWTEvent.MOUSE_EVENT_MASK);
+    }
+
+    static boolean beepOnClick() {
+        try {
+            Class<?> reg = Class.forName("vdo.uis.avt.RegistryHandler", true, firmware);
+            Class<?> rn = Class.forName("vdo.bsl.svc.reg.RegistryNode", true, firmware);
+            Object node = reg.getMethod("getRegistryNode", String.class).invoke(null, "/system/uiset");
+            return node == null || (Boolean) rn.getMethod("getBoolean", String.class, boolean.class).invoke(node, "BeepOnClick", true);
+        } catch (Throwable t) {
+            return true;
+        }
+    }
+
     static void tap(int x, int y) {
         java.awt.Window screen = null;
         for (java.awt.Window w : java.awt.Window.getWindows())
@@ -700,6 +729,8 @@ public class Host implements Function<Object[], Object> {
             }
             default:
                 Object r = Playback.apply(key, a);   // the file players and their event queue
+                if (r != Playback.NONE) return r;
+                r = Traffic.apply(key, a);           // the traffic library
                 if (r != Playback.NONE) return r;
                 Agent.note("host: no handler for " + key, "returning null");
                 return null;

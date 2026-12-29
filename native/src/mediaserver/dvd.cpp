@@ -1,9 +1,13 @@
 // Copyright (c) 2026 Kristiyan (krcenov) - RNS510 Firmware Host, https://github.com/krcenov/RNS510-Firmware-Host
 // Licensed under the PolyForm Noncommercial License 1.0.0 (see LICENSE).
 //
-// The unit's DVD player, MOST function block DVDVideoPlayer (0x34, instance 0x10), as the
-// firmware's DVD source (vdo.mm.cp2.dvd.audvid, through the shadow
-// vdo.cp2.most.sdvdvideoplayer.DVDVideoPlayerS) talks to it, played by libVLC.
+// The unit's disc drive players, played by libVLC:
+//   the DVD player, MOST function block DVDVideoPlayer (0x34, instance 0x10), as the firmware's
+//   DVD source (vdo.mm.cp2.dvd.audvid, through the shadow vdo.cp2.most.sdvdvideoplayer.
+//   DVDVideoPlayerS) talks to it;
+//   the CD player, AudioDiskPlayer (0x31), for the firmware's CD source (vdo.mm.cp2.dvd.cdda,
+//   shadow vdo.p2.most.adp.AudioDiskPlayerS): an audio CD in a real drive (its table of
+//   contents, the tracks played as cdda:///), or a folder of audio files standing in for one.
 //
 // libVLC is the user's own VLC (3.x), loaded at run time (libvlc.dll from its folder): it reads
 // DVD images and discs alike (dvd:///<image or drive>), with menus, and decrypts CSS discs with
@@ -16,6 +20,10 @@
 
 #define NOMINMAX
 #include <windows.h>
+#include <mfapi.h>
+#include <mfidl.h>
+#include <winioctl.h>
+#include <ntddcdrm.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -59,6 +67,8 @@ struct Vlc {
     HMODULE dll = nullptr;
     libvlc_instance_t* (*new_)(int, const char* const*) = nullptr;
     libvlc_media_t* (*media_new_location)(libvlc_instance_t*, const char*) = nullptr;
+    libvlc_media_t* (*media_new_path)(libvlc_instance_t*, const char*) = nullptr;
+    void (*media_add_option)(libvlc_media_t*, const char*) = nullptr;
     void (*media_release)(libvlc_media_t*) = nullptr;
     libvlc_media_player_t* (*player_new_from_media)(libvlc_media_t*) = nullptr;
     void (*player_release)(libvlc_media_player_t*) = nullptr;
@@ -123,6 +133,7 @@ struct Vlc {
             }
         }
         bool ok = get(new_, "libvlc_new") && get(media_new_location, "libvlc_media_new_location") &&
+                  get(media_new_path, "libvlc_media_new_path") && get(media_add_option, "libvlc_media_add_option") &&
                   get(media_release, "libvlc_media_release") &&
                   get(player_new_from_media, "libvlc_media_player_new_from_media") &&
                   get(player_release, "libvlc_media_player_release") && get(set_hwnd, "libvlc_media_player_set_hwnd") &&
@@ -152,6 +163,9 @@ struct Vlc {
         return inst != nullptr;
     }
 } g_vlc;
+
+// the unit's audio crossbar: the drive's DVD and CD audio connected to the loudspeakers (muted if not)
+int g_dvd_heard = 1, g_cd_heard = 1;
 
 // ---- the video layer: a window under the firmware's screen window, over the video's
 // rectangle (the screen's colour key makes the firmware's video area transparent)
@@ -299,7 +313,7 @@ struct Player {
         g_vlc.set_hwnd(mp, video_window());
         g_vlc.video_set_mouse_input(mp, 0);
         g_vlc.video_set_key_input(mp, 0);
-        g_vlc.audio_set_volume(mp, volume);
+        g_vlc.audio_set_volume(mp, g_dvd_heard ? volume : 0);
         log("DVD: opened " + mrl);
         return true;
     }
@@ -618,7 +632,7 @@ struct Player {
                     g_vlc.set_pause(mp, 1);
                     g_vlc.set_time(mp, 0);
                 }
-                g_vlc.audio_set_volume(mp, volume);
+                g_vlc.audio_set_volume(mp, g_dvd_heard ? volume : 0);
                 available_titles();
                 title_position();
                 chapter_position();
@@ -656,6 +670,459 @@ struct Player {
         }
     }
 } g_player;
+
+// ---- the other video inputs (TV, AUX, the rear-view camera): a picture the host chose, a video
+// file or the PC's webcam (dshow://), played looping into the video layer while the firmware
+// shows that input. The DVD drive's input is the DVD player's.
+
+struct VideoInput {
+    std::string mrl;
+    libvlc_media_player_t* mp = nullptr;
+
+    void stop() {
+        if (mp) {
+            g_vlc.stop(mp);
+            g_vlc.player_release(mp);
+            mp = nullptr;
+        }
+        mrl.clear();
+    }
+
+    void show(const std::string& what) {
+        if (what == mrl && mp) return;
+        stop();
+        if (what.empty() || what == "-" || !g_vlc.load()) return;
+        libvlc_media_t* m = what.find("://") != std::string::npos ? g_vlc.media_new_location(g_vlc.inst, what.c_str())
+                                                                   : g_vlc.media_new_path(g_vlc.inst, what.c_str());
+        if (!m) return;
+        g_vlc.media_add_option(m, ":input-repeat=65535");
+        g_vlc.media_add_option(m, ":no-audio");
+        mp = g_vlc.player_new_from_media(m);
+        g_vlc.media_release(m);
+        if (!mp) return;
+        g_vlc.set_hwnd(mp, video_window());
+        g_vlc.video_set_mouse_input(mp, 0);
+        g_vlc.video_set_key_input(mp, 0);
+        g_vlc.play(mp);
+        mrl = what;
+        log("video input: " + what);
+    }
+} g_input;
+
+// ---- the CD player
+
+void cdreply(int fkt, int op, const Out& o) {
+    std::string hex;
+    char h[3];
+    for (uint8_t c : o.b) {
+        snprintf(h, sizeof h, "%02x", c);
+        hex += h;
+    }
+    if (g_send) g_send("cdmost " + std::to_string(fkt) + " " + std::to_string(op) + " " + hex);
+}
+
+const int TRACK_POSITION = 514, RANDOM = 1104, SCAN = 1105, REPEAT = 1106, NEXT_TRACK = 1107, SINGLE_TRACK_MODE = 1112,
+          MEDIA_INFO_DETAIL = 1299, AUDIO_DISK_INFO_DETAIL = 1312;
+const int MEDIA_NORMAL = 0, MEDIA_END = 2;
+
+std::wstring wide(const std::string& s) {
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    std::wstring w(n, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), &w[0], n);
+    return w;
+}
+std::string narrow(const std::wstring& w) {
+    int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+    std::string s(n, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), &s[0], n, nullptr, nullptr);
+    return s;
+}
+
+struct CdTrack {
+    std::string title, path;   // path: the file (a folder's track); empty: the drive's track
+    int number = 0;            // the disc's track number
+    int64_t begin = 0, length = 0;   // ms
+};
+
+// an audio file's length (Media Foundation's source: its presentation's duration), ms
+int64_t file_length(const std::string& path) {
+    IMFSourceResolver* res = nullptr;
+    IUnknown* src = nullptr;
+    IMFMediaSource* ms = nullptr;
+    IMFPresentationDescriptor* pd = nullptr;
+    MF_OBJECT_TYPE type = MF_OBJECT_INVALID;
+    UINT64 d = 0;
+    if (SUCCEEDED(MFCreateSourceResolver(&res)) &&
+        SUCCEEDED(res->CreateObjectFromURL(wide(path).c_str(), MF_RESOLUTION_MEDIASOURCE, nullptr, &type, &src)) &&
+        SUCCEEDED(src->QueryInterface(IID_PPV_ARGS(&ms))) && SUCCEEDED(ms->CreatePresentationDescriptor(&pd)))
+        pd->GetUINT64(MF_PD_DURATION, &d);
+    if (pd) pd->Release();
+    if (ms) { ms->Shutdown(); ms->Release(); }
+    if (src) src->Release();
+    if (res) res->Release();
+    return static_cast<int64_t>(d / 10000);
+}
+
+// a real drive's audio tracks from its table of contents (data tracks left out)
+bool read_toc(const std::string& drive, std::vector<CdTrack>& out) {
+    std::wstring dev = L"\\\\.\\" + wide(drive.substr(0, 2));
+    HANDLE h = CreateFileW(dev.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    CDROM_TOC toc{};
+    DWORD got = 0;
+    BOOL ok = DeviceIoControl(h, IOCTL_CDROM_READ_TOC, nullptr, 0, &toc, sizeof toc, &got, nullptr);
+    CloseHandle(h);
+    if (!ok) return false;
+    auto ms = [](const TRACK_DATA& t) { return (int64_t(t.Address[1]) * 60 + t.Address[2]) * 1000 + t.Address[3] * 1000 / 75; };
+    int n = toc.LastTrack - toc.FirstTrack + 1;
+    for (int i = 0; i < n && i < MAXIMUM_NUMBER_TRACKS - 1; i++) {
+        const TRACK_DATA& t = toc.TrackData[i];
+        if (t.Control & 4) continue;   // data
+        CdTrack k;
+        k.number = t.TrackNumber;
+        k.begin = ms(t);
+        k.length = ms(toc.TrackData[i + 1]) - k.begin;
+        k.title = "Track " + std::to_string(k.number);
+        out.push_back(k);
+    }
+    return !out.empty();
+}
+
+// a folder's audio files, in name order, as tracks one after the other
+bool read_folder(const std::string& folder, std::vector<CdTrack>& out) {
+    static const wchar_t* const kExt[] = {L".mp3", L".wav", L".wma", L".flac", L".m4a", L".aac", L".ogg", L".opus"};
+    std::vector<std::wstring> names;
+    WIN32_FIND_DATAW f;
+    HANDLE h = FindFirstFileW((wide(folder) + L"\\*").c_str(), &f);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    do {
+        if (f.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        std::wstring n = f.cFileName;
+        size_t dot = n.rfind(L'.');
+        if (dot == std::wstring::npos) continue;
+        std::wstring e = n.substr(dot);
+        for (wchar_t& c : e) c = towlower(c);
+        for (const wchar_t* k : kExt)
+            if (e == k) { names.push_back(n); break; }
+    } while (FindNextFileW(h, &f));
+    FindClose(h);
+    std::sort(names.begin(), names.end(), [](const std::wstring& a, const std::wstring& b) { return _wcsicmp(a.c_str(), b.c_str()) < 0; });
+    int64_t at = 2000;   // as on a disc: the first track two seconds in
+    for (const std::wstring& n : names) {
+        CdTrack k;
+        k.path = folder + (folder.back() == '\\' ? "" : "\\") + narrow(n);
+        k.number = static_cast<int>(out.size()) + 1;
+        k.title = narrow(n.substr(0, n.rfind(L'.')));
+        k.begin = at;
+        k.length = std::max<int64_t>(1000, file_length(k.path));
+        at += k.length;
+        out.push_back(k);
+        if (out.size() == 99) break;
+    }
+    return !out.empty();
+}
+
+struct CdPlayer {
+    std::string disc;                 // the drive (D:\) or folder; "" = no audio CD
+    bool drive = false;
+    std::vector<CdTrack> tracks;
+    libvlc_media_player_t* mp = nullptr;
+    int cur = 1;                      // the track (its number)
+    int deck = DECK_STOP;
+    int next = 0;                     // the next track to play (0: the following one)
+    int single = 0, repeat = 0, random = 0, scan = 0;
+    int volume = 50;
+    int search = 0;
+    int last_track = -1, last_deck = -1;
+    int64_t last_second = -1;
+
+    int first() const { return tracks.empty() ? 0 : tracks.front().number; }
+    int last() const { return tracks.empty() ? 0 : tracks.back().number; }
+    const CdTrack* track(int n) const {
+        for (const CdTrack& k : tracks) if (k.number == n) return &k;
+        return nullptr;
+    }
+    int64_t play_time() const { return tracks.empty() ? 0 : tracks.back().begin + tracks.back().length - tracks.front().begin; }
+    int64_t disk_id() const {   // the disc's identity: its tracks' layout
+        int64_t id = static_cast<int64_t>(tracks.size());
+        for (const CdTrack& k : tracks) id = id * 31 + k.length;
+        return id & 0x7FFFFFFF;
+    }
+
+    bool load(const std::string& path) {
+        close();
+        tracks.clear();
+        disc = path;
+        drive = path.size() <= 3 && path.size() >= 2 && path[1] == ':';
+        bool ok = drive ? read_toc(path, tracks) : read_folder(path, tracks);
+        if (!ok) {
+            log("CD: no audio tracks in " + path);
+            disc.clear();
+            return false;
+        }
+        cur = first();
+        log("CD: " + path + ": " + std::to_string(tracks.size()) + " tracks, " + std::to_string(play_time() / 1000) + " s");
+        return true;
+    }
+
+    void close() {
+        if (mp) {
+            g_vlc.stop(mp);
+            g_vlc.player_release(mp);
+            mp = nullptr;
+        }
+        deck = DECK_STOP;
+        search = 0;
+        last_track = last_deck = -1;
+        last_second = -1;
+    }
+
+    // track n from its start (or at ms in it), playing unless paused is wanted
+    bool start(int n, int64_t at = 0, bool play = true) {
+        const CdTrack* k = track(n);
+        if (!k || !g_vlc.load()) return false;
+        if (mp) {
+            g_vlc.stop(mp);
+            g_vlc.player_release(mp);
+            mp = nullptr;
+        }
+        libvlc_media_t* m = nullptr;
+        if (k->path.empty()) {
+            std::string mrl = "cdda:///" + disc.substr(0, 2) + "/";
+            m = g_vlc.media_new_location(g_vlc.inst, mrl.c_str());
+            if (m) g_vlc.media_add_option(m, (":cdda-track=" + std::to_string(k->number)).c_str());
+        } else {
+            m = g_vlc.media_new_path(g_vlc.inst, k->path.c_str());
+        }
+        if (!m) return false;
+        mp = g_vlc.player_new_from_media(m);
+        g_vlc.media_release(m);
+        if (!mp) return false;
+        g_vlc.audio_set_volume(mp, g_cd_heard ? volume : 0);
+        cur = n;
+        g_vlc.play(mp);
+        if (at > 0) g_vlc.set_time(mp, at);
+        if (!play) g_vlc.set_pause(mp, 1);
+        return true;
+    }
+
+    int state() const { return mp ? g_vlc.get_state(mp) : 0; }
+    int64_t track_ms() const { return mp ? std::max<int64_t>(0, g_vlc.get_time(mp)) : 0; }
+    int64_t disk_ms() const {
+        const CdTrack* k = track(cur);
+        return (k ? k->begin : 0) + track_ms();
+    }
+
+    // ---- statuses
+    void deck_status() { cdreply(DECK_STATUS, OP_STATUS, Out().byte(deck)); }
+    void track_position() { cdreply(TRACK_POSITION, OP_STATUS, Out().word(disc.empty() ? 0 : cur)); }
+    void time_position() { cdreply(TIME_POSITION, OP_STATUS, Out().byte(0).byte(0).lng(disk_ms()).lng(track_ms())); }
+    void next_track() { cdreply(NEXT_TRACK, OP_STATUS, Out().byte(0).byte(0).word(next).byte(0).byte(0)); }
+    void media_info() {
+        Out o;
+        o.byte(0).byte(0);
+        if (!disc.empty()) o.str("Audio CD").byte(1).byte(1).word(first()).word(last()).lng(play_time());
+        cdreply(MEDIA_INFO, OP_STATUS, o);
+    }
+    void media_info_detail() {
+        Out o;
+        o.byte(0).byte(0);
+        if (!disc.empty())
+            o.str("Audio CD").byte(1).byte(1).word(first()).word(last()).lng(play_time()).lng(disk_id()).str("").str("");
+        cdreply(MEDIA_INFO_DETAIL, OP_STATUS, o);
+    }
+    void audio_disk_info_detail() {
+        Out o;
+        o.byte(0).byte(0);
+        for (const CdTrack& k : tracks) o.str(k.title).lng(k.length).word(k.number).str("").lng(k.begin);
+        cdreply(AUDIO_DISK_INFO_DETAIL, OP_STATUS, o);
+    }
+
+    void all_statuses() {
+        if (disc.empty()) return;
+        cdreply(DECK_EVENT, OP_STATUS, Out().byte(0));
+        cdreply(MEDIA_EVENT, OP_STATUS, Out().byte(MEDIA_NORMAL));
+        deck_status();
+        media_info();
+        media_info_detail();
+        track_position();
+        time_position();
+        next_track();
+        cdreply(SINGLE_TRACK_MODE, OP_STATUS, Out().byte(single));
+        cdreply(REPEAT, OP_STATUS, Out().byte(repeat));
+        cdreply(RANDOM, OP_STATUS, Out().byte(random));
+        cdreply(SCAN, OP_STATUS, Out().byte(scan));
+    }
+
+    void status_of(int fkt) {
+        switch (fkt) {
+            case DECK_STATUS: deck_status(); break;
+            case DECK_EVENT: if (!disc.empty()) cdreply(DECK_EVENT, OP_STATUS, Out().byte(0)); break;
+            case MEDIA_EVENT: cdreply(MEDIA_EVENT, OP_STATUS, Out().byte(MEDIA_NORMAL)); break;
+            case TRACK_POSITION: track_position(); break;
+            case TIME_POSITION: time_position(); break;
+            case NEXT_TRACK: next_track(); break;
+            case MEDIA_INFO: media_info(); break;
+            case MEDIA_INFO_DETAIL: media_info_detail(); break;
+            case AUDIO_DISK_INFO_DETAIL: audio_disk_info_detail(); break;
+            case SINGLE_TRACK_MODE: cdreply(SINGLE_TRACK_MODE, OP_STATUS, Out().byte(single)); break;
+            case REPEAT: cdreply(REPEAT, OP_STATUS, Out().byte(repeat)); break;
+            case RANDOM: cdreply(RANDOM, OP_STATUS, Out().byte(random)); break;
+            case SCAN: cdreply(SCAN, OP_STATUS, Out().byte(scan)); break;
+            default: break;
+        }
+    }
+
+    // ---- commands
+    void set_deck(int v) {
+        switch (v) {
+            case DECK_PLAY:
+                search = 0;
+                if (mp && state() == 4) g_vlc.set_pause(mp, 0);
+                else if (!mp || state() != 3) start(cur);
+                if (mp) g_vlc.set_rate(mp, 1.0f);
+                deck = DECK_PLAY;
+                break;
+            case DECK_PAUSE:
+            case DECK_PRESTOP:
+                if (mp) g_vlc.set_pause(mp, 1);
+                deck = v == DECK_PAUSE ? DECK_PAUSE : DECK_STOP;
+                break;
+            case DECK_STOP:
+                if (mp) { g_vlc.stop(mp); g_vlc.player_release(mp); mp = nullptr; }
+                deck = DECK_STOP;
+                break;
+            case DECK_FF:
+                search = 4;
+                if (mp) g_vlc.set_rate(mp, 4.0f);
+                deck = DECK_FF;
+                break;
+            case DECK_FR:
+                search = -4;
+                deck = DECK_FR;
+                break;
+            case 50: go(cur + 1); break;   // next title
+            case 51: go(cur - 1); break;   // previous title
+            default: log("CD: deck status " + std::to_string(v) + " not handled"); break;
+        }
+        deck_status();
+    }
+
+    void go(int n) {
+        if (n < first()) n = first();
+        if (n > last()) n = last();
+        bool play = deck == DECK_PLAY || deck == DECK_FF || deck == DECK_FR;
+        start(n, 0, play);
+        if (!play) deck = DECK_PAUSE;
+        track_position();
+    }
+
+    void seek_disk(int64_t ms) {
+        for (const CdTrack& k : tracks)
+            if (ms >= k.begin && ms < k.begin + k.length) {
+                if (k.number != cur || !mp) start(k.number, ms - k.begin, deck == DECK_PLAY);
+                else g_vlc.set_time(mp, ms - k.begin);
+                return;
+            }
+    }
+
+    void handle(int fkt, int op, const std::vector<uint8_t>& d) {
+        if (fkt == NOTIFICATION) {
+            if (op != 0 || d.empty()) return;
+            if (d[0] == 0) all_statuses();
+            else if (d[0] == 1)
+                for (size_t i = 3; i + 1 < d.size(); i += 2) status_of(word_at(d, i));
+            return;
+        }
+        if (op == 1) {
+            status_of(fkt);
+            return;
+        }
+        switch (fkt) {
+            case SOURCE_ACTIVITY: {
+                int activity = d.size() > 1 ? d[1] : 0;
+                if (activity == 2 && deck != DECK_PLAY) set_deck(DECK_PLAY);
+                else if (activity == 1 && deck == DECK_PLAY) set_deck(DECK_PAUSE);
+                else if (activity == 0 && deck != DECK_STOP) set_deck(DECK_PRESTOP);
+                cdreply(SOURCE_ACTIVITY, OP_STATUS, Out().byte(d.size() > 0 ? d[0] : 1).byte(activity));
+                break;
+            }
+            case DECK_STATUS:
+                if (!d.empty()) set_deck(d[0]);
+                break;
+            case TRACK_POSITION:
+                if (op == 3) go(cur + std::max(1, d.empty() ? 1 : static_cast<int>(d[0])));
+                else if (op == 4) go(cur - std::max(1, d.empty() ? 1 : static_cast<int>(d[0])));
+                else go(word_at(d, 0));
+                break;
+            case TIME_POSITION: {
+                int pos = d.empty() ? 0 : d[0];
+                if (op == 3 || op == 4) {   // steps of a second
+                    int64_t step = (d.size() > 2 ? d[2] : 1) * 1000LL * (op == 3 ? 1 : -1);
+                    seek_disk(std::max<int64_t>(first() ? track(first())->begin : 0, disk_ms() + step));
+                } else if (pos == 1) {
+                    seek_disk(long_at(d, 2));
+                } else if (mp) {
+                    g_vlc.set_time(mp, long_at(d, 2));
+                }
+                time_position();
+                break;
+            }
+            case NEXT_TRACK:
+                next = word_at(d, 2);
+                next_track();
+                break;
+            case SINGLE_TRACK_MODE:
+                single = d.empty() ? 0 : d[0];
+                cdreply(SINGLE_TRACK_MODE, OP_STATUS, Out().byte(single));
+                break;
+            case REPEAT: case RANDOM: case SCAN: {
+                int v = d.empty() ? 0 : d[0];
+                (fkt == REPEAT ? repeat : fkt == RANDOM ? random : scan) = v;
+                cdreply(fkt, OP_STATUS, Out().byte(v));
+                break;
+            }
+            default:
+                log("CD: fkt " + std::to_string(fkt) + " op " + std::to_string(op) + " not handled");
+                break;
+        }
+    }
+
+    // a track's end: the next one (the one asked for, or the following), or the disc's end
+    void track_ended() {
+        if (single) {
+            cdreply(MEDIA_EVENT, OP_STATUS, Out().byte(MEDIA_END));
+            deck = DECK_STOP;
+            return;
+        }
+        int n = next > 0 ? next : cur + 1;
+        next = 0;
+        if (repeat == 1) n = cur;
+        if (n > last()) {
+            if (repeat == 2) n = first();
+            else {
+                deck = DECK_STOP;
+                cdreply(MEDIA_EVENT, OP_STATUS, Out().byte(MEDIA_END));
+                if (mp) { g_vlc.player_release(mp); mp = nullptr; }
+                cur = first();
+                return;
+            }
+        }
+        start(n);
+        next_track();
+    }
+
+    void tick() {
+        if (disc.empty()) return;
+        int st = state();
+        if (search < 0 && st == 3) g_vlc.set_time(mp, std::max<int64_t>(0, g_vlc.get_time(mp) - 4000));
+        if (st == 6 && deck != DECK_STOP) track_ended();
+        if (deck != last_deck) { last_deck = deck; deck_status(); }
+        if (cur != last_track) { last_track = cur; track_position(); }
+        int64_t s = track_ms() / 1000;
+        if (s != last_second && st == 3) { last_second = s; time_position(); }
+    }
+} g_cd;
 
 }  // namespace
 
@@ -718,9 +1185,53 @@ bool command(const std::string& line) {
         place_video();
         return true;
     }
+    if (verb == "cd") {   // cd <drive or folder> | cd -: the audio CD in the drive, or none
+        std::string path;
+        std::getline(in, path);
+        if (!path.empty() && path[0] == ' ') path.erase(0, 1);
+        bool had = !g_cd.disc.empty();
+        if (path == "-") {
+            g_cd.close();
+            g_cd.disc.clear();
+            g_cd.tracks.clear();
+            if (had) {
+                g_cd.deck_status();
+                cdreply(MEDIA_EVENT, OP_STATUS, Out().byte(6));   // the disc gone
+            }
+            log("CD: none");
+        } else if (g_cd.load(path)) {
+            cdreply(DECK_EVENT, OP_STATUS, Out().byte(0));
+            g_cd.media_info_detail();
+        }
+        return true;
+    }
+    if (verb == "inputs") {   // inputs <dvd 0|1> <cd 0|1>: the unit's crossbar connects the drive's audio or not
+        in >> g_dvd_heard >> g_cd_heard;
+        if (g_player.mp && g_player.prepared) g_vlc.audio_set_volume(g_player.mp, g_dvd_heard ? g_player.volume : 0);
+        if (g_cd.mp) g_vlc.audio_set_volume(g_cd.mp, g_cd_heard ? g_cd.volume : 0);
+        return true;
+    }
+    if (verb == "videoinput") {   // videoinput <file or MRL> | videoinput -
+        std::string what;
+        std::getline(in, what);
+        if (!what.empty() && what[0] == ' ') what.erase(0, 1);
+        g_input.show(what);
+        return true;
+    }
+    if (verb == "cdmost") {
+        int fkt = 0, op = 0;
+        std::string hex;
+        in >> fkt >> op >> hex;
+        std::vector<uint8_t> d;
+        for (size_t i = 0; i + 1 < hex.size(); i += 2) d.push_back(static_cast<uint8_t>(std::stoi(hex.substr(i, 2), nullptr, 16)));
+        g_cd.handle(fkt, op, d);
+        return true;
+    }
     if (verb == "dvdvolume") {
-        in >> g_player.volume;
-        if (g_player.mp && g_player.prepared) g_vlc.audio_set_volume(g_player.mp, g_player.volume);
+        in >> g_cd.volume;
+        if (g_cd.mp) g_vlc.audio_set_volume(g_cd.mp, g_cd_heard ? g_cd.volume : 0);
+        g_player.volume = g_cd.volume;   // the drive's players: the same volume
+        if (g_player.mp && g_player.prepared) g_vlc.audio_set_volume(g_player.mp, g_dvd_heard ? g_player.volume : 0);
         return true;
     }
     return false;
@@ -728,9 +1239,14 @@ bool command(const std::string& line) {
 
 void tick() {
     g_player.tick();
+    g_cd.tick();
     if (g_video_on && g_layer_on) place_video();   // follows the screen window
 }
 
-void shutdown() { g_player.close(); }
+void shutdown() {
+    g_player.close();
+    g_cd.close();
+    g_input.stop();
+}
 
 }  // namespace dvd

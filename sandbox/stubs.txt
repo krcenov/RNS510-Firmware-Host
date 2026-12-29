@@ -38,9 +38,26 @@ vdo.mm.p2.video.VideoInRendererToUGL.adjustDisplayAspectRatio(S[I[I)I host
 vdo.mm.p2.video.VideoInRendererToUGL.setClippingOffset(IIII)I default
 vdo.mm.p2.video.VideoInRendererToUGL.selectVideoSource(B)I host
 vdo.mm.p2.video.VideoInRendererToUGL.isSignalPresent(Z)Z host
+# the unit's audio crossbar: which input plays on the loudspeakers (fwstub.Playback.crossbar)
+vdo.cp2.media.net.xc.XCNative.connectEntAudio(SSZ)I host
+vdo.cp2.media.net.xc.XCNative.disconnectEntAudio(SS)I host
 vdo.awt.layer.Layer.getMaxNumberLayers()I host
 vdo.awt.layer.Layer.getNativeLayerId(I)I host
 vdo.awt.layer.Layer.setVisible(IZ)V host
+# the navigation's voice output: fwstub.Playback (UVOPlayer), on mediaserver (Windows' speech)
+vdo.viva.synthesis.uvo.UVOPlayer.init()I host
+vdo.viva.synthesis.uvo.UVOPlayer.deinit()I host
+vdo.viva.synthesis.uvo.UVOPlayer.create(ILjava/lang/String;)I host
+vdo.viva.synthesis.uvo.UVOPlayer.destroy(I)I host
+vdo.viva.synthesis.uvo.UVOPlayer.realize(I)I host
+vdo.viva.synthesis.uvo.UVOPlayer.deallocate(I)I host
+vdo.viva.synthesis.uvo.UVOPlayer.start(I)I host
+vdo.viva.synthesis.uvo.UVOPlayer.stop(I)I host
+vdo.viva.synthesis.uvo.UVOPlayer.setMediaList(I[Ljava/lang/String;I)I host
+# SVOX (the speech synthesiser): its voices and a synthesiser, for the voice output above
+com.svox.svdo.SvoxNative.getVoices(Ljava/lang/String;Ljava/lang/String;)[Ljava/lang/String; host
+com.svox.svdo.SvoxNative.createSynthesizer(Ljava/lang/String;)J host
+com.svox.svdo.SvoxNative.getServiceId(J)Ljava/lang/String; host
 # messages to devices on the MOST bus: fwstub.Most (the built-in amplifier answers its fades)
 vdo.most.impl.net.NetWrapper.SendMsgToNative(ISSSSI[B)Z host
 # the media admin's folder reading (SD card, discs): fwstub.Media.readDir
@@ -52,3 +69,16 @@ vdo.svc.media.dirscan.Directory.rewind(I)V host
 vdo.svc.media.dirscan.Directory.close(I)V host
 # state queries the start-up waits on: the driver is there
 vdo.e60.drivesupport.cddvd.DriveJNIWrapper.isStarted()Z true
+# the traffic library (TMC): message database, texts, location tables, decoder (fwstub.Traffic)
+vdo.nav.tri.tis.tmc.TMCDecoder.initFM(Ljava/lang/Class;Lvdo/nav/tri/tic/TMSListener;)V host
+vdo.nav.tri.tis.tmc.TableManager.getSupportedLanguages(Ljava/util/List;)Ljava/util/List; host
+vdo.nav.tri.tis.tmc.TableManager.getLanguage()Ljava/util/Locale; host
+vdo.nav.tri.tis.db.std.DatabaseAccess.setListener(Lvdo/nav/tri/tis/db/TrafficMessageDatabaseListener;)V host
+vdo.nav.tri.tis.db.std.DatabaseAccess.getAllTrafficMessages()V host
+vdo.nav.tri.tis.db.std.DatabaseAccess.getTrafficMessageDetails(IILvdo/nav/tri/tis/db/TrafficMessageDetails;Lvdo/nav/tri/tis/db/TrafficMessageDetailsFactory;)Lvdo/nav/tri/tis/db/TrafficMessageDetails; host
+vdo.nav.tri.tis.db.std.DatabaseAccess.clearDDB()V host
+vdo.nav.tri.tms.vw.VWTextGenerator.generateShortMsgText(Lvdo/nav/tri/tms/TrafficMessage;)Lvdo/nav/tri/tms/TIText; host
+vdo.nav.tri.tms.vw.VWTextGenerator.generateLongMsgText(Lvdo/nav/tri/tms/TrafficMessage;)Lvdo/nav/tri/tms/TIText; host
+vdo.nav.tri.tms.vw.VWTextGenerator.generateShortLocationText(Lvdo/nav/tri/tms/TrafficMessage;)Lvdo/nav/tri/tms/TIText; host
+vdo.nav.tri.tms.vw.VWTextGenerator.generateLongLocationText(Lvdo/nav/tri/tms/TrafficMessage;)Lvdo/nav/tri/tms/TIText; host
+vdo.nav.tri.tic.std.CATMCDecoder.decryptLocationCode(II)I host

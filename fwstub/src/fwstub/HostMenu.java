@@ -31,6 +31,13 @@ import java.util.concurrent.Executors;
  *   language    de | en-gb | fr | ...                   (/system/settings Language)
  *   sd          the folder standing for the SD card      (fwstub.Media)
  *   disc        the folder standing for a data disc      (fwstub.Media; unset: the drive empty)
+ *   pdc         yes | no: parking sensors fitted          (fwstub.Car)
+ *   speed       the car's speed, km/h                     (fwstub.Car)
+ *   rvc         yes | no: a rear-view camera fitted       (/config RVCLow)
+ *   tv          yes | no: the TV tuner (TV, AUX video)    (fwstub.Car)
+ *   amp         builtin | dynaudio: the amplifier          (/settings/audio AmplifierConstellation 0 | 6)
+ *   traffic     yes | no: simulated traffic messages     (fwstub.Traffic)
+ *   rvcsource, tvsource, auxsource   a video input's picture: webcam | file:<path>  (fwstub.Playback)
  */
 final class HostMenu {
     private HostMenu() {}
@@ -93,12 +100,15 @@ final class HostMenu {
         startDayNightFollower();
         applyString("system/settings", "DistanceUnit", SETTINGS.getProperty("distance"));
         applyString("system/settings", "TemperatureUnit", SETTINGS.getProperty("temperature"));
+        String speedSetting = SETTINGS.getProperty("speed");
+        Car.setSpeed(speedSetting != null ? Integer.parseInt(speedSetting) : 0);   // and the drive's speed followed
         String language = SETTINGS.getProperty("language");
         if (language != null) applyLanguage(language);
         String sd = SETTINGS.getProperty("sd");
         if (sd != null && new java.io.File(sd).isDirectory()) Media.insertSd(sd);
         String disc = SETTINGS.getProperty("disc");
-        Media.insertDisc(disc != null && new java.io.File(disc).exists() ? disc : null);
+        String discPath = disc != null && disc.startsWith(Media.AUDIO_CD) ? disc.substring(Media.AUDIO_CD.length()) : disc;
+        Media.insertDisc(discPath != null && new java.io.File(discPath).exists() ? disc : null);
     }
 
     /** The HMI's language: the registry value, which LabelManager reads at run-up; then its
@@ -187,10 +197,15 @@ final class HostMenu {
             Class<?> nodeType = Class.forName("vdo.bsl.svc.reg.RegistryNode", true, Host.firmware);
             Object root = svc.getMethod("getSystemRegistry").invoke(service);
             Object node = nodeType.getMethod("node", String.class).invoke(root, "/settings/audio");
+            // the amplifier the menu codes: the built-in one (constellation 0) or the Dynaudio sound
+            // system's external one (6, the firmware's bapamp channel set and fwstub.Most's amplifier)
+            String amp = SETTINGS.getProperty("amp");
+            int constellation = "dynaudio".equals(amp) ? 6 : 0;
             for (String key : new String[]{"AmplifierConstellation", "AudioVariant"}) {
                 int value = (Integer) nodeType.getMethod("getInt", String.class, int.class).invoke(node, key, -1);
-                if (value < 0) {
-                    nodeType.getMethod("putInt", String.class, int.class).invoke(node, key, 0);
+                int want = key.equals("AmplifierConstellation") ? constellation : 0;
+                if (value < 0 || (key.equals("AmplifierConstellation") && amp != null && value != want)) {
+                    nodeType.getMethod("putInt", String.class, int.class).invoke(node, key, want);
                     Agent.note("host: amplifier coding", "/settings/audio " + key + " = " + nodeType.getMethod("getInt", String.class, int.class).invoke(node, key, -1));
                 }
             }
@@ -202,15 +217,39 @@ final class HostMenu {
             // each curve and selector its first (1), each gain none (0).
             byte[] items = packedCodingItems();
             if (items == null) return;
-            for (String amp : new String[]{"0", "1"}) {
-                Object curves = nodeType.getMethod("node", String.class).invoke(root, "/settings/audio/0/" + amp + "/0");
+            for (String a : new String[]{"0", "1"}) {
+                String path = "/settings/audio/" + constellation + "/" + a + "/0";
+                Object curves = nodeType.getMethod("node", String.class).invoke(root, path);
                 if (nodeType.getMethod("getByteArray", String.class, byte[].class).invoke(curves, "ByteArray", null) == null) {
                     nodeType.getMethod("putByteArray", String.class, byte[].class).invoke(curves, "ByteArray", items);
-                    Agent.note("host: amplifier coding", "/settings/audio/0/" + amp + "/0 ByteArray = the first curves");
+                    Agent.note("host: amplifier coding", path + " ByteArray = the first curves");
                 }
             }
         } catch (Throwable t) {
             Agent.note("host: amplifier coding", "failed: " + t);
+        }
+    }
+
+    /**
+     * The rear-view camera coding: a camera wired to the unit's own video input (the parking
+     * application's "RVC low", /config RVCLow in the system registry, read at its run-up). With
+     * it, reverse gear shows the camera's picture, which the host takes from a webcam or a video
+     * file (the menu's choice, fwstub.Playback).
+     */
+    static void cameraCoding() {
+        try {
+            Class<?> ctx = Class.forName("vdo.uis.avt.UISetContext", true, Host.firmware);
+            Object service = ctx.getMethod("getRegistryService").invoke(null);
+            Class<?> svc = Class.forName("vdo.bsl.svc.reg.RegistryService", true, Host.firmware);
+            Class<?> nodeType = Class.forName("vdo.bsl.svc.reg.RegistryNode", true, Host.firmware);
+            Object root = svc.getMethod("getSystemRegistry").invoke(service);
+            Object node = nodeType.getMethod("node", String.class).invoke(root, "/config");
+            boolean on = "yes".equals(SETTINGS.getProperty("rvc"));
+            nodeType.getMethod("putBoolean", String.class, boolean.class).invoke(node, "RVCLow", on);
+            nodeType.getMethod("flush").invoke(node);
+            Agent.note("host: camera coding", "/config RVCLow = " + on);
+        } catch (Throwable t) {
+            Agent.note("host: camera coding", "failed: " + t);
         }
     }
 
@@ -269,6 +308,36 @@ final class HostMenu {
         for (String[] l : LANGUAGES)
             languages.add(choice(language, languages, l[0], "language", l[1], () -> applyLanguage(l[1])));
         coding.add(language);
+        CheckboxMenuItem pdc = new CheckboxMenuItem("Parking sensors (PDC)", !"no".equals(SETTINGS.getProperty("pdc")));
+        pdc.addItemListener(e -> {
+            boolean on = e.getStateChange() == ItemEvent.SELECTED;
+            SETTINGS.setProperty("pdc", on ? "yes" : "no");
+            save();
+            Car.pdc = on;   // the car's equipment: read by the unit at its next start
+        });
+        coding.add(pdc);
+        CheckboxMenuItem rvc = new CheckboxMenuItem("Rear-view camera", "yes".equals(SETTINGS.getProperty("rvc")));
+        rvc.addItemListener(e -> {
+            boolean on = e.getStateChange() == ItemEvent.SELECTED;
+            SETTINGS.setProperty("rvc", on ? "yes" : "no");
+            save();
+            APPLY.execute(HostMenu::cameraCoding);   // read by the unit at its next start
+        });
+        coding.add(rvc);
+        CheckboxMenuItem tvItem = new CheckboxMenuItem("TV tuner (TV, AUX video)", "yes".equals(SETTINGS.getProperty("tv")));
+        tvItem.addItemListener(e -> {
+            boolean on = e.getStateChange() == ItemEvent.SELECTED;
+            SETTINGS.setProperty("tv", on ? "yes" : "no");
+            save();
+            Car.tv = on;   // the car's equipment: read by the unit at its next start
+        });
+        coding.add(tvItem);
+        Menu ampMenu = new Menu("Amplifier");
+        List<CheckboxMenuItem> amps = new ArrayList<>();
+        amps.add(choice(ampMenu, amps, "Built-in", "amp", "builtin", () -> Agent.note("host: amplifier", "built-in (from the next start)")));
+        amps.add(choice(ampMenu, amps, "Dynaudio (external)", "amp", "dynaudio", () -> Agent.note("host: amplifier", "Dynaudio (from the next start)")));
+        if (SETTINGS.getProperty("amp") == null) amps.get(0).setState(true);
+        coding.add(ampMenu);
         bar.add(coding);
 
         Menu car = new Menu("Car");
@@ -287,6 +356,36 @@ final class HostMenu {
         temperatures.add(choice(temperature, temperatures, "Celsius", "temperature", "C", () -> applyString("system/settings", "TemperatureUnit", "C")));
         temperatures.add(choice(temperature, temperatures, "Fahrenheit", "temperature", "F", () -> applyString("system/settings", "TemperatureUnit", "F")));
         car.add(temperature);
+        car.addSeparator();
+        Menu speed = new Menu("Speed");
+        List<CheckboxMenuItem> speeds = new ArrayList<>();
+        for (int kmh : new int[]{0, 10, 30, 50, 80, 100, 130, 160}) {
+            String v = String.valueOf(kmh);
+            speeds.add(choice(speed, speeds, kmh + " km/h", "speed", v, () -> Car.setSpeed(kmh)));
+        }
+        car.add(speed);
+        CheckboxMenuItem reverse = new CheckboxMenuItem("Reverse gear", false);   // not kept: the car starts in neutral
+        reverse.addItemListener(e -> {
+            boolean on = e.getStateChange() == ItemEvent.SELECTED;
+            APPLY.execute(() -> Car.setReverse(on));
+        });
+        car.add(reverse);
+        java.awt.MenuItem warmer = new java.awt.MenuItem("Climate: warmer (left)");
+        warmer.addActionListener(e -> APPLY.execute(() -> Car.changeTemperature(5)));
+        car.add(warmer);
+        java.awt.MenuItem cooler = new java.awt.MenuItem("Climate: cooler (left)");
+        cooler.addActionListener(e -> APPLY.execute(() -> Car.changeTemperature(-5)));
+        car.add(cooler);
+        CheckboxMenuItem traffic = new CheckboxMenuItem("Traffic messages (simulated)", "yes".equals(SETTINGS.getProperty("traffic")));
+        traffic.addItemListener(e -> {
+            boolean v = e.getStateChange() == ItemEvent.SELECTED;
+            SETTINGS.setProperty("traffic", v ? "yes" : "no");
+            save();
+            Traffic.setOn(v);
+        });
+        car.add(traffic);
+        car.addSeparator();
+        car.add(videoChoice("Rear-view camera picture", "rvcsource", true));
         bar.add(car);
 
         Menu media = new Menu("Media");
@@ -332,6 +431,16 @@ final class HostMenu {
             APPLY.execute(() -> Media.insertDisc(iso));
         });
         media.add(isoInsert);
+        java.awt.MenuItem cdInsert = new java.awt.MenuItem("Insert audio CD (folder of audio files)...");
+        cdInsert.addActionListener(e -> {
+            String folder = chooseFolder("Folder of audio files to play as an audio CD (its tracks in name order)", SETTINGS.getProperty("disc"));
+            if (folder == null) return;
+            Agent.note("host: menu", "audio CD " + folder);
+            SETTINGS.setProperty("disc", Media.AUDIO_CD + folder);
+            save();
+            APPLY.execute(() -> Media.insertDisc(Media.AUDIO_CD + folder));
+        });
+        media.add(cdInsert);
         java.awt.MenuItem discEject = new java.awt.MenuItem("Eject disc");
         discEject.addActionListener(e -> {
             Agent.note("host: menu", "disc ejected");
@@ -340,11 +449,52 @@ final class HostMenu {
             APPLY.execute(() -> Media.insertDisc(null));
         });
         media.add(discEject);
+        media.addSeparator();
+        media.add(videoChoice("TV picture", "tvsource", false));
+        media.add(videoChoice("AUX picture", "auxsource", false));
         bar.add(media);
         return bar;
     }
 
     static MenuBar bar;   // the window's menu bar, once made
+
+    /**
+     * A video input's picture (fwstub.Playback.videoInput): none, the PC's webcam (the camera
+     * only), or a video file; kept as the setting key: "webcam" or "file:" and the path.
+     */
+    static Menu videoChoice(String label, String key, boolean webcam) {
+        Menu m = new Menu(label);
+        List<CheckboxMenuItem> group = new ArrayList<>();
+        String now = SETTINGS.getProperty(key, "");
+        CheckboxMenuItem none = new CheckboxMenuItem("None", now.isEmpty());
+        CheckboxMenuItem cam = webcam ? new CheckboxMenuItem("Webcam", now.equals("webcam")) : null;
+        CheckboxMenuItem file = new CheckboxMenuItem("Video file...", now.startsWith("file:"));
+        group.add(none);
+        if (cam != null) group.add(cam);
+        group.add(file);
+        Runnable mark = () -> {
+            String v = SETTINGS.getProperty(key, "");
+            none.setState(v.isEmpty());
+            if (cam != null) cam.setState(v.equals("webcam"));
+            file.setState(v.startsWith("file:"));
+        };
+        none.addItemListener(e -> { SETTINGS.remove(key); save(); mark.run(); Playback.videoInputsChanged(); });
+        if (cam != null) cam.addItemListener(e -> { SETTINGS.setProperty(key, "webcam"); save(); mark.run(); Playback.videoInputsChanged(); });
+        file.addItemListener(e -> {
+            javax.swing.JFileChooser chooser = new javax.swing.JFileChooser(SETTINGS.getProperty(key, "").replaceFirst("^file:", ""));
+            chooser.setDialogTitle(label + ": video file");
+            if (chooser.showOpenDialog(null) == javax.swing.JFileChooser.APPROVE_OPTION) {
+                SETTINGS.setProperty(key, "file:" + chooser.getSelectedFile().getAbsolutePath());
+                save();
+                Playback.videoInputsChanged();
+            }
+            mark.run();
+        });
+        m.add(none);
+        if (cam != null) m.add(cam);
+        m.add(file);
+        return m;
+    }
 
     static String chooseFolder(String title, String start) {
         javax.swing.JFileChooser chooser = new javax.swing.JFileChooser(start);
@@ -353,7 +503,8 @@ final class HostMenu {
         return chooser.showOpenDialog(null) == javax.swing.JFileChooser.APPROVE_OPTION ? chooser.getSelectedFile().getAbsolutePath() : null;
     }
 
-    /** A key-file line "menu Coding/Language/English": that item picked, as by a click. */
+    /** A key-file line "menu Coding/Language/English": that item picked, as by a click (a check
+     *  item toggled). */
     static void pick(String path) {
         java.awt.EventQueue.invokeLater(() -> {
             String[] parts = path.split("/");
@@ -370,10 +521,12 @@ final class HostMenu {
                 for (java.awt.event.ActionListener l : found.getActionListeners()) l.actionPerformed(ev);
                 return;
             }
+            // a check item: toggled, as by a click (a choice's item stays chosen: its group keeps one)
             CheckboxMenuItem item = (CheckboxMenuItem) found;
-            item.setState(true);
+            boolean on = !item.getState();
+            item.setState(on);
             for (java.awt.event.ItemListener l : item.getItemListeners())
-                l.itemStateChanged(new ItemEvent(item, ItemEvent.ITEM_STATE_CHANGED, item, ItemEvent.SELECTED));
+                l.itemStateChanged(new ItemEvent(item, ItemEvent.ITEM_STATE_CHANGED, item, on ? ItemEvent.SELECTED : ItemEvent.DESELECTED));
         });
     }
 

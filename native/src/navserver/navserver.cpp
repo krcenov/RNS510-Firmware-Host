@@ -511,6 +511,107 @@ Value trigger_value(int stage, int64_t maneuver, double to_m, double from_m, boo
                                            {"positionProperty", E(urban ? "POSITION_PROPERTY_URBAN" : "POSITION_PROPERTY_NONURBAN")},
                                            {"announcementPartition", I(3)}});
 }
+// --- spoken guidance ----------------------------------------------------------------------------
+//
+// The firmware speaks what the engine sends it: sentences (GuidanceSentenceChangedNfy) in the voice
+// language it set (SetVoiceLanguageReq), checked against that language before they are queued. Its
+// speech layer splits them into the voice prompts it knows and speaks the rest as text. The engine
+// composes them per manoeuvre stage: German in the prompts' own words, English otherwise.
+constexpr int32_t kGuidanceSentenceChanged = 33817344, kVoiceLanguageChanged = 33819136;
+constexpr int32_t kTrafficSituationChanged = 117900304;   // roadwayblocking TrafficSituationChangedAspect
+std::mutex g_voice_mutex;
+std::string g_voice_lang = "en_GB";
+std::atomic<int32_t> g_sentence_key{1};
+
+std::string voice_language() {
+    std::lock_guard<std::mutex> lock(g_voice_mutex);
+    return g_voice_lang;
+}
+
+// "in dreihundert metern" / "in 300 metres", rounded to the steps the prompts have
+std::string distance_phrase(bool de, double m) {
+    static const char* const kDeOnes[] = {"", "ein", "zwei", "drei", "vier", "fünf", "sechs", "sieben", "acht", "neun",
+                                          "zehn", "elf", "zwölf", "dreizehn", "vierzehn", "fünfzehn", "sechszehn", "siebzehn",
+                                          "achtzehn", "neunzehn", "zwanzig"};
+    static const char* const kDeTens[] = {"", "", "zwanzig", "dreißig", "vierzig", "fünfzig", "sechzig", "siebzig", "achtzig", "neunzig"};
+    if (m < 75) return de ? "in fünfzig metern" : "In 50 metres,";
+    if (m < 950) {
+        int h = static_cast<int>(std::lround(m / 50.0)) * 50;   // 100, 150, 200, 250, 300...
+        if (h > 300) h = h / 100 * 100;
+        if (!de) return "In " + std::to_string(h) + " metres,";
+        std::string w = std::string(h / 100 == 1 ? "ein" : kDeOnes[h / 100]) + "hundert" + (h % 100 ? "fünfzig" : "");
+        return "in " + w + " metern";
+    }
+    if (m < 1250) return de ? "in einem kilometer" : "In 1 kilometre,";
+    if (m < 1750) return de ? "in ein-einhalb kilometern" : "In one and a half kilometres,";
+    if (m < 2250) return de ? "in zwei kilometern" : "In 2 kilometres,";
+    if (m < 2750) return de ? "in zwei-einhalb kilometern" : "In two and a half kilometres,";
+    int km = static_cast<int>(std::lround(m / 1000.0));
+    if (km > 20) km = km / 10 * 10;
+    if (km > 90) km = 90;
+    if (!de) return "In " + std::to_string(km) + " kilometres,";
+    return std::string("in ") + (km <= 20 ? kDeOnes[km] : kDeTens[km / 10]) + " kilometern";
+}
+
+// the sentence for a manoeuvre: "now" at stage 1, else the distance; empty when there is none
+std::string guidance_sentence(const nav::Route& r, size_t k, double to_m, bool now, const std::string& lang) {
+    static const char* const kDeOrd[] = {"ersten", "ersten", "zweiten", "dritten", "vierten", "fünften", "sechsten", "siebten", "achten"};
+    static const char* const kEnOrd[] = {"first", "first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth"};
+    if (k >= r.maneuvers.size()) return std::string();
+    bool de = lang.compare(0, 2, "de") == 0;
+    const Maneuver& m = r.maneuvers[k];
+    std::string when = now ? (de ? "jetzt" : "Now") : distance_phrase(de, to_m);
+    if (m.pictogram == "Arrived")
+        return now ? (de ? "das ziel ist erreicht." : "You have reached your destination.")
+                   : (de ? when + " ist das ziel erreicht." : when + " you will reach your destination.");
+    if (m.pictogram.compare(0, 10, "Roundabout") == 0) {
+        int e = std::max(1, std::min(8, m.exit));
+        return de ? when + " im kreisverkehr die " + kDeOrd[e] + " ausfahrt ausfahren."
+                  : when + " at the roundabout, take the " + kEnOrd[e] + " exit.";
+    }
+    double a = m.angle, f = std::fabs(a);
+    const char* side_de = a > 0 ? "rechts" : "links";
+    const char* side_en = a > 0 ? "right" : "left";
+    if (f <= 20) return de ? when + " geradeaus." : when + " continue straight on.";
+    if (f >= 160) return de ? when + " bitte wenden." : when + " please turn around.";
+    if (f <= 45) return de ? when + " halb " + side_de + " halten." : when + " keep " + side_en + ".";
+    if (f >= 120) return de ? when + " scharf " + side_de + " abbiegen." : when + " turn sharp " + side_en + ".";
+    return de ? when + " " + side_de + " abbiegen." : when + " turn " + side_en + ".";
+}
+
+void notify(int32_t handle, int32_t aspect, const std::string& type, const Value& fields);
+Value guidance_sentence_value(const std::string& text, int64_t maneuver, double to_m, bool forced) {
+    return O("GuidanceSentenceDescription",
+             {{"sentenceDescriptionType", E("SENTENCE_DESCRIPTION_GUIDANCE")},
+              {"sentenceKey", I(g_sentence_key++)},
+              {"details", S("")},
+              {"sentence", S(text)},
+              {"priority", I(forced ? 1 : 2)},
+              {"timestampSent", I(0)},
+              {"timestampExpire", I(0)},
+              {"duration", I(0)},
+              {"interruptible", B(true)},
+              {"ignoreSilent", B(forced)},
+              {"language", S(voice_language())},
+              {"unitOfMeasurement", E("UNIT_OF_MEASUREMENT_METRICAL")},
+              {"forced", B(forced)},
+              {"firstRelatedManeuverDescription", I(maneuver)},
+              {"countRelatedManeuverDescriptions", I(1)},
+              {"distanceToManeuverDescription", I(static_cast<int64_t>(std::max(0.0, to_m)))},
+              {"distanceToManeuverDescriptionInitial", I(static_cast<int64_t>(std::max(0.0, to_m)))},
+              {"positionProperty", E("POSITION_PROPERTY_URBAN")}});
+}
+
+// speak the sentence for manoeuvre k (index) of the guided route
+void announce(int32_t guidance_model, const nav::Route& r, int64_t k, double to_m, bool now, bool forced) {
+    if (k < 0) return;
+    std::string text = guidance_sentence(r, static_cast<size_t>(k), to_m, now, voice_language());
+    if (text.empty()) return;
+    logf("guidance: say \"%s\"%s\n", text.c_str(), forced ? " (forced)" : "");
+    notify(guidance_model, kGuidanceSentenceChanged, "GuidanceSentenceChangedNfy",
+           O("GuidanceSentenceChangedNfy", {{"guidanceSentences", A({guidance_sentence_value(text, k + 1, to_m, forced)})}}));
+}
+
 constexpr int32_t kStreetAddress = 37121, kMapMatchingPosition = 37122;
 constexpr int32_t kMapConfigurationChanged = 33685760;
 
@@ -519,6 +620,7 @@ struct RouteObj {
     int mode = 0;                                  // the router's: 0 fastest, 1 shortest, 2 economic
     std::mutex m;
     bool done = false, ok = false;
+    std::atomic<bool> guided{false};               // its guidance (the drive) began: once
     std::string why;
     nav::Route route;
 };
@@ -756,6 +858,8 @@ Value car_mm_position();
 // The guided route is ready: its first manoeuvre, and the car starts along it.
 void guidance_began(RouteP r) {
     if (!r->ok || r->route.maneuvers.empty()) return;
+    // the calculation's end and the start of guidance may both get here
+    if (r->guided.exchange(true)) return;
     g_map.route(r->route.points);
     notify(g_guidance_model, kManeuverChanged, "ManeuverChangedNfy",
            O("ManeuverChangedNfy", {{"maneuverDescription", maneuver_value(r->route, static_cast<size_t>(next_maneuver_index(r->route, 0)))}}));
@@ -812,9 +916,11 @@ void guidance_began(RouteP r) {
                 if (tier < 0) tier = speed_tier(g_car.speed);
                 int stage = trigger_stage(to_m, tier, &from_m);
                 if (last_stage == 0 || stage < last_stage) {
+                    bool first = last_stage == 0;
                     last_stage = stage;
                     notify(g_guidance_model, kManeuverTriggerChanged, "ManeuverTriggerChangedNfy",
                            trigger_value(stage, k + 1, to_m, from_m, tier == 2));
+                    if (stage < 4 && !(first && stage == 1 && k > 0)) announce(g_guidance_model, r->route, k, to_m, stage == 1, false);
                 }
             }
             std::string street = r->route.street_at(along);
@@ -996,7 +1102,22 @@ const std::map<std::string, Handler>& handlers() {
              return O("GetDisplayLanguageRsp",
                       {{"displayLanguage", O("DisplayLanguage", {{"language", S("en_GB")}, {"transtype", E("TRANSLATION_TYPE_NONE")}})}});
          }},
-        {"GetVoiceLanguageReq", [](const Request&) { return O("StringResultRsp", {{"result", S("en_GB")}}); }},
+        {"GetVoiceLanguageReq", [](const Request&) { return O("StringResultRsp", {{"result", S(voice_language())}}); }},
+        // the voice language the firmware loaded (its speech layer's): sentences come in it
+        {"SetVoiceLanguageReq",
+         [](const Request& r) {
+             std::string lang = r.fields.str_of("voiceLanguage");
+             bool ok = r.fields.str_of("languageChangeRequestStatus") == "REQUEST_STATUS_SUCCESS";
+             if (ok && !lang.empty()) {
+                 std::lock_guard<std::mutex> lock(g_voice_mutex);
+                 g_voice_lang = lang;
+             }
+             Value nfy = O("VoiceLanguageChangedNfy", {{"language", S(ok ? lang : voice_language())},
+                                                       {"languageChangeRequest", E(r.fields.str_of("languageChangeRequest"))},
+                                                       {"languageChangeRequestStatus", E(r.fields.str_of("languageChangeRequestStatus"))}});
+             std::thread([nfy] { notify(-1, kVoiceLanguageChanged, "VoiceLanguageChangedNfy", nfy); }).detach();
+             return Value();
+         }},
         {"GetUnitOfMeasurementReq", [](const Request&) { return O("GetUnitOfMeasurementRsp", {{"unit", I(0)}}); }},   // metric
 
         // the map database (the media asked for: only the hard disk holds one)
@@ -1521,6 +1642,7 @@ const std::map<std::string, Handler>& handlers() {
              {
                  std::lock_guard<std::mutex> lock(g_guidance.m);
                  g_guidance.route = ro;
+                 if (ro) ro->guided = false;   // guided again (after a stop): the drive starts anew
                  g_guidance.along = 0;
              }
              logf("guidance started on route %d\n", ro ? ro->handle : -1);
@@ -1552,6 +1674,44 @@ const std::map<std::string, Handler>& handlers() {
                  notify(g_guidance_model, kGuidanceStatusChanged, "GuidanceStatusChangedNfy",
                         O("GuidanceStatusChangedNfy", {{"guidanceStatusSet", changed(guidance_status(false))}}));
              }).detach();
+             return Value();
+         }},
+        // a traffic message for the engine to place (the firmware sends point locations with their
+        // coordinates): assessed as resolved, so the traffic screens list it. The map and the
+        // routing don't use it yet.
+        {"AddTrafficInformationReq",
+         [](const Request& r) {
+             const Value* m = r.fields.get("tiMsg");
+             int64_t id = m ? m->int_of("tiMsgID") : 0, version = m ? m->int_of("versionNumber") : 0;
+             std::thread([id, version] {
+                 std::this_thread::sleep_for(std::chrono::milliseconds(300));
+                 notify(-1, kTrafficSituationChanged, "TrafficSituationChangedNfy",
+                        O("TrafficSituationChangedNfy",
+                          {{"trafficSituationReason", E("INFORMATION_UPDATE_ASSESSMENT")},
+                           {"currentCarPosition", coordinate(g_car.lat, g_car.lon)},   // the listeners read it
+                           {"trafficSituationArray", A({O("TrafficSituation", {{"trafficMessageId", I(id)},
+                                                                                {"versionNumber", I(version)},
+                                                                                {"assessmentStatus", E("RESOLVED")}})})}}));
+             }).detach();
+             return Value();
+         }},
+        // the driver asked (the right knob): the sentence for the manoeuvre ahead
+        {"RequestGuidanceSentencesReq",
+         [](const Request& r) {
+             bool forced = r.fields.int_of("isUserForcedAnnouncement") != 0;
+             RouteP ro;
+             double along = 0;
+             {
+                 std::lock_guard<std::mutex> lock(g_guidance.m);
+                 ro = g_guidance.route;
+                 along = g_guidance.along;
+             }
+             if (ro && ro->ok) {
+                 std::thread([ro, along, forced] {
+                     int64_t k = next_maneuver_index(ro->route, along);
+                     if (k >= 0) announce(g_guidance_model, ro->route, k, ro->route.maneuvers[static_cast<size_t>(k)].at - along, false, forced);
+                 }).detach();
+             }
              return Value();
          }},
         {"IsGuidanceActiveReq",
@@ -1872,6 +2032,100 @@ void listen_service(const Service* svc) {
     }
 }
 
+// --- traffic for the host (fwstub.Traffic) ------------------------------------------------------
+//
+// The unit's traffic messages come from the radio's TMC (RDS) or DAB; the PC has no tuner yet. Until
+// it has one, the host shows simulated messages, placed by the engine on the roads ahead on the
+// guided route: one every few kilometres, with the road's name and the towns around it. The host
+// asks on 127.0.0.1:4730 with a line "traffic"; the answer: one line per message,
+//   id|ALERT-C event|category|latitude|longitude|length m|road|from|to
+// and "end". Without guidance, none. "drive": "<guided 0|1> <km/h>", the simulated drive's speed.
+constexpr int kHostPort = 4730;
+
+std::string traffic_lines() {
+    RouteP r;
+    double along = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_guidance.m);
+        r = g_guidance.route;
+        along = g_guidance.along;
+    }
+    std::string out;
+    if (!r || !r->ok) return out + "end\n";
+    // the events of the route: ALERT-C event codes with the map icons' categories
+    // (map/mappoiicons.prop TrafficInfo): stationary traffic, queuing traffic, accident, roadworks
+    static const int kEvents[][2] = {{101, 2}, {108, 7}, {201, 6}, {701, 4}};
+    static const double kAhead[] = {2500, 7000, 15000, 30000};
+    const nav::Route& R = r->route;
+    for (int k = 0; k < 4; ++k) {
+        double at = kAhead[k] + std::fmod(static_cast<double>(r->handle) * 137.0, 900.0);   // stable per route
+        if (at + 400 > R.length) break;
+        double len = 800 + 600 * k;
+        double head = at, tail = std::max(0.0, at - len);
+        Pt p = R.point_at(head), q = R.point_at(tail);
+        std::string road = R.street_at(head);
+        std::string from = g_addr.nearest_city(q.lon, q.lat).name, to = g_addr.nearest_city(p.lon, p.lat).name;
+        for (std::string* s : {&road, &from, &to})
+            for (char& c : *s) if (c == '|' || c == '\n') c = ' ';
+        char line[512];
+        snprintf(line, sizeof line, "%d|%d|%d|%.5f|%.5f|%d|%s|%s|%s\n", r->handle * 8 + k, kEvents[k][0], kEvents[k][1], p.lat, p.lon,
+                 static_cast<int>(len), road.c_str(), from.c_str(), to.c_str());
+        out += line;
+    }
+    (void)along;
+    return out + "end\n";
+}
+
+void serve_host(SOCKET c) {
+    std::string in;
+    char buf[256];
+    int n;
+    while ((n = recv(c, buf, sizeof buf, 0)) > 0) {
+        in.append(buf, n);
+        size_t e;
+        while ((e = in.find('\n')) != std::string::npos) {
+            std::string cmd = in.substr(0, e);
+            in.erase(0, e + 1);
+            if (!cmd.empty() && cmd.back() == '\r') cmd.pop_back();
+            std::string reply = "end\n";
+            if (cmd == "traffic") {
+                reply = traffic_lines();
+            } else if (cmd == "drive") {   // the simulated drive: guided or not, the car's speed (km/h)
+                bool guided;
+                {
+                    std::lock_guard<std::mutex> lock(g_guidance.m);
+                    guided = g_guidance.route != nullptr;
+                }
+                char line[64];
+                snprintf(line, sizeof line, "%d %d\nend\n", guided ? 1 : 0, static_cast<int>(g_car.speed + 0.5f));
+                reply = line;
+            }
+            send(c, reply.data(), static_cast<int>(reply.size()), 0);
+        }
+    }
+    closesocket(c);
+}
+
+void listen_host() {
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    BOOL yes = TRUE;
+    setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&yes), sizeof yes);
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_port = htons(static_cast<u_short>(kHostPort));
+    inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
+    if (bind(s, reinterpret_cast<sockaddr*>(&a), sizeof a) != 0 || listen(s, 4) != 0) {
+        logf("[host] cannot listen on 127.0.0.1:%d (error %d)\n", kHostPort, WSAGetLastError());
+        return;
+    }
+    logf("[host] listening on 127.0.0.1:%d\n", kHostPort);
+    while (true) {
+        SOCKET c = accept(s, nullptr, nullptr);
+        if (c == INVALID_SOCKET) break;
+        std::thread(serve_host, c).detach();
+    }
+}
+
 }  // namespace
 
 // navserver --route <disc> lat lon lat lon: one route, printed (a check of the router)
@@ -2056,6 +2310,7 @@ int main(int argc, char** argv) {
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return 1;
     std::vector<std::thread> threads;
     for (const Service& svc : kServices) threads.emplace_back(listen_service, &svc);
+    threads.emplace_back(listen_host);   // the host's queries (traffic)
     for (auto& t : threads) t.join();
     WSACleanup();
     return 0;

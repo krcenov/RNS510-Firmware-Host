@@ -276,8 +276,20 @@ final class Media {
         }
     }
 
-    /** A disc: a folder or drive root linked at /cddos, or an ISO image (a video DVD), and
-     *  announced; null: the empty drive. */
+    /** A folder standing for an audio CD (its audio files the tracks): the disc setting's prefix. */
+    static final String AUDIO_CD = "audiocd:";
+
+    /** An audio CD in a real drive: Windows shows its tracks as Track01.cda ... */
+    static boolean isAudioCd(String path) {
+        File f = new File(path);
+        if (!f.isDirectory() || f.getParent() != null) return false;   // a drive's root only
+        String[] cda = f.list((d, n) -> n.toLowerCase().endsWith(".cda"));
+        return cda != null && cda.length > 0;
+    }
+
+    /** A disc: a folder or drive root linked at /cddos, an ISO image (a video DVD), an audio CD
+     *  (a real one, or "audiocd:" and a folder of audio files), and announced; null: the empty
+     *  drive. */
     static synchronized void insertDisc(String folder) {
         Object old = discMedium;
         discMedium = null;
@@ -289,7 +301,9 @@ final class Media {
                 else if (folder != null) Files.delete(link);   // the empty drive's folder
             }
             Object medium;
-            boolean video = folder != null && isVideoDvd(folder);
+            boolean audio = folder != null && (folder.startsWith(AUDIO_CD) || isAudioCd(folder));
+            if (folder != null && folder.startsWith(AUDIO_CD)) folder = folder.substring(AUDIO_CD.length());
+            boolean video = folder != null && !audio && isVideoDvd(folder);
             dvd = video ? folder : null;
             if (folder == null) {
                 Files.createDirectories(link);
@@ -299,6 +313,20 @@ final class Media {
                     driveEvent(8, 0, 4);                                 // no medium type
                     driveEvent(1, 0, 2);                                 // no medium
                 }
+            } else if (audio) {
+                // an audio CD: the drive reports it, the CD player plays it
+                Files.createDirectories(link);
+                Playback.send("cd " + folder);                           // the tracks read first
+                driveEvent(1, 1, 0);                                     // inserting
+                driveEvent(1, 4, 1);                                     // medium in
+                driveEvent(2, 1, 0);                                     // analysing
+                driveEvent(8, 3, 0);                                     // CD audio
+                driveEvent(2, 5, 1);                                     // stopped
+                String name = new File(folder).getName();
+                medium = medium("Internal.Drive.DVD", DISC_MOUNT, name.isEmpty() ? folder : name, "cdaudio");
+                @SuppressWarnings("unchecked")
+                Hashtable<Object, Object> m = (Hashtable<Object, Object>) medium;
+                m.put("recognition_type", "pattern");
             } else if (video) {
                 // a video DVD: the drive reports it, the player plays it (its files aren't read)
                 Files.createDirectories(link);
@@ -323,8 +351,10 @@ final class Media {
             admin("newMediaData", medium);
             discMedium = medium;
             Playback.send("dvd " + (video ? folder : "-"));   // the DVD player's disc
-            if (video) Playback.send("dvdvolume " + Playback.volume);
-            Agent.note("host: disc", folder == null ? "drive empty" : (video ? "video DVD inserted: " : "inserted: ") + folder);
+            if (!audio) Playback.send("cd -");                 // ... and the CD player's
+            if (video || audio) Playback.send("dvdvolume " + Playback.volume);
+            Agent.note("host: disc", folder == null ? "drive empty"
+                                     : (video ? "video DVD inserted: " : audio ? "audio CD inserted: " : "inserted: ") + folder);
         } catch (Throwable t) {
             Agent.note("host: disc", "failed: " + t);
         }

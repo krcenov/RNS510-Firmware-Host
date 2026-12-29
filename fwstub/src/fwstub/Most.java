@@ -34,6 +34,23 @@ final class Most {
     /** The DVD video player (DVDVideoPlayer, 0x34, instance 0x10): the unit's DVD drive's
      *  player; its messages go to mediaserver, which plays the disc. */
     static final int DVD_PLAYER = 0x34, DVD_INST = 0x10;
+    /** The drive's audio CD player (AudioDiskPlayer, 0x31, instance 0x30: the firmware's
+     *  configuration, Shadow.InstID 48, of the shadow its CD source uses; the block's other
+     *  instances are other devices' -- CD changers -- the car doesn't have): played by
+     *  mediaserver too. */
+    static final int CD_PLAYER = 0x31, CD_INST = 0x30;
+    /** The Dynaudio sound system's amplifier (BAP AudioAmplifier, 0x22, instance 0x22), coded
+     *  instead of the built-in one (Coding: Amplifier; /settings/audio AmplifierConstellation 6). */
+    static final int BAP_AMP = 0x22, BAP_AMP_INST = 0x22;
+    static final int BAP_FSG_SETUP = 526, BAP_FSG_OPERATION_STATE = 527, POWER_AMP_ON = 528, CONNECT = 529,
+                     BAP_CHANGE_VOLUME = 533, CURRENT_VOLUME = 534;
+    static volatile byte[] bapVolume = {20, 20, 20, 20};
+    /** The amplifier's beep generator (BeepGeneration, 0x91, instance 0x10): sine tones and
+     *  chimes (touch clicks, confirmations); played by mediaserver. */
+    static final int BEEPER = 0x91, BEEPER_INST = 0x10;
+    static final int SINE_FREQ = 0x200, CHIME_CURVE = 0x201, SINE = 0x202, CHIME = 0x203;
+    static final byte OP_PROCESSING = 0x0B;
+    static volatile int sineHz = 1000, chimeCurve = 1;
 
     static Class<?> wrapper() throws Exception {
         return Class.forName("vdo.most.impl.net.NetWrapper", true, Host.firmware);
@@ -71,6 +88,8 @@ final class Most {
     static final int FADE_IN_OUT = 0x200, FADE_INFO = 0x201, SOURCE_SELECT = 0x200, CHANGE_VOLUME = 0x202;
     /** The loudspeakers' main (entertainment) channel's sink. */
     static final int MAIN_SINK = 0x80;
+    /** ... and the mixing sink of the navigation announcements. */
+    static final int NAV_SINK = 0x82;
     static final byte OP_STATUS = 0x0C;
 
     /**
@@ -85,6 +104,16 @@ final class Most {
      * answer.
      */
     static boolean send(int dev, int fblock, int inst, int fkt, int op, byte[] data) {
+        if (fblock == BEEPER && inst == BEEPER_INST) return beep(dev, fkt, op, data);
+        if (Car.handles(fblock, inst)) return Car.send(dev, fblock, inst, fkt, op, data);   // the car's control units
+        if (fblock == BAP_AMP && inst == BAP_AMP_INST) return bapAmp(dev, fkt, op, data);
+        if (fblock == CD_PLAYER && inst == CD_INST) {   // the CD player: played by mediaserver
+            cdDevice = dev;
+            StringBuilder h = new StringBuilder();
+            for (int i = 0; data != null && i < data.length; i++) h.append(String.format("%02x", data[i]));
+            Playback.send("cdmost " + fkt + " " + op + " " + h);
+            return true;
+        }
         if (fblock == DVD_PLAYER && inst == DVD_INST) {   // the DVD player: played by mediaserver
             dvdDevice = dev;
             StringBuilder h = new StringBuilder();
@@ -94,7 +123,10 @@ final class Most {
         }
         if (fblock == RADIO_AMPLIFIER && inst == MAIN_SINK && fkt == CHANGE_VOLUME && data != null && data.length >= 2)
             Playback.volume((short) (((data[0] & 0xFF) << 8) | (data[1] & 0xFF)));
+        if (fblock == RADIO_AMPLIFIER && inst == NAV_SINK && fkt == CHANGE_VOLUME && data != null && data.length >= 2)
+            Playback.navVolume((short) (((data[0] & 0xFF) << 8) | (data[1] & 0xFF)));
         if (fblock == RADIO_AMPLIFIER && inst == ROUTER && fkt == SOURCE_SELECT && op == 0 && data != null) {
+            if (data.length >= 2) Agent.note("host: audio route", "channel " + (data[0] & 0xFF) + " <- source " + (data[1] & 0xFF));
             byte[] status = data.clone();
             REPLIES.execute(() -> reply(dev, fblock, inst, SOURCE_SELECT, OP_STATUS, status));
         } else if (fblock == RADIO_AMPLIFIER && inst >= FIRST_SINK && fkt == FADE_IN_OUT && op == 0 && data != null && data.length > 0) {
@@ -102,6 +134,107 @@ final class Most {
             REPLIES.execute(() -> reply(dev, fblock, inst, FADE_INFO, OP_STATUS, new byte[]{state}));
         }
         return true;
+    }
+
+    /**
+     * The beep generator: the sine's frequency (a word, Hz) and the chime's curve (a byte) are
+     * set first and confirmed with their status; a StartResult (op 2, the length in ms) plays
+     * the tone, answered with Processing, then the Result once its time is over; Abort (op 1)
+     * cuts it off.
+     */
+    static final java.util.concurrent.ScheduledExecutorService BEEPS =
+        java.util.concurrent.Executors.newSingleThreadScheduledExecutor(r -> {
+            Thread th = new Thread(r, "fwstub host: beeps");
+            th.setDaemon(true);
+            return th;
+        });
+    static java.util.concurrent.ScheduledFuture<?> beepEnd;
+
+    static synchronized boolean beep(int dev, int fkt, int op, byte[] data) {
+        int word = data != null && data.length >= 2 ? ((data[0] & 0xFF) << 8) | (data[1] & 0xFF) : 0;
+        if ((fkt == SINE_FREQ || fkt == CHIME_CURVE) && (op == 0 || op == 2) && data != null && data.length > 0) {
+            if (fkt == SINE_FREQ) sineHz = word;
+            else chimeCurve = data[0] & 0xFF;
+            byte[] status = data.clone();
+            REPLIES.execute(() -> reply(dev, BEEPER, BEEPER_INST, fkt, OP_STATUS, status));
+        } else if ((fkt == SINE || fkt == CHIME) && op == 2) {
+            int ms = Math.max(20, word);
+            Playback.send(fkt == SINE ? "beep sine " + sineHz + " " + ms : "beep chime " + chimeCurve + " " + ms);
+            if (beepEnd != null) beepEnd.cancel(false);
+            REPLIES.execute(() -> reply(dev, BEEPER, BEEPER_INST, fkt, OP_PROCESSING, new byte[0]));
+            byte[] result = {(byte) (ms >> 8), (byte) ms};
+            beepEnd = BEEPS.schedule(() -> REPLIES.execute(() -> reply(dev, BEEPER, BEEPER_INST, fkt, OP_STATUS, result)),
+                                     ms, java.util.concurrent.TimeUnit.MILLISECONDS);
+        } else if ((fkt == SINE || fkt == CHIME) && op == 1) {
+            Playback.send("beepstop");
+            if (beepEnd != null) beepEnd.cancel(false);
+            REPLIES.execute(() -> reply(dev, BEEPER, BEEPER_INST, fkt, OP_STATUS, new byte[]{0, 0}));
+        }
+        return true;
+    }
+
+    static volatile int cdDevice;
+
+    /**
+     * The Dynaudio amplifier: available (FBlockAvailability 0, set up, in normal operation); it
+     * powers on and connects sources when asked (PowerAmpOn and ChangeVolume are methods:
+     * StartResult answered with Processing and the Result); its volumes (four channels, in steps)
+     * are confirmed but not applied: the firmware asks 0 on every channel here (its curves for
+     * this amplifier aren't coded as a car's), so the PC's volume stays. Other settings (balance,
+     * fader, bass, ...) are confirmed as set.
+     */
+    static boolean bapAmp(int dev, int fkt, int op, byte[] data) {
+        if (fkt == 1) {                      // notifications: the statuses
+            if (op == 0 && data != null && data.length > 0)
+                for (int f : new int[]{FBLOCK_AVAILABILITY, BAP_FSG_SETUP, BAP_FSG_OPERATION_STATE, CURRENT_VOLUME})
+                    bapStatus(dev, f);
+            return true;
+        }
+        if (op == 1) { bapStatus(dev, fkt); return true; }
+        if (op == 2 && (fkt == POWER_AMP_ON || fkt == BAP_CHANGE_VOLUME)) {
+            if (fkt == BAP_CHANGE_VOLUME && data != null && data.length >= 4) {
+                bapVolume = java.util.Arrays.copyOf(data, 4);
+                Agent.note("host: Dynaudio amplifier", "volume " + (data[0] & 0xFF) + " / " + (data[1] & 0xFF) + " / " + (data[2] & 0xFF) + " / " + (data[3] & 0xFF));
+            }
+            byte[] result = data == null ? new byte[0] : data.clone();
+            REPLIES.execute(() -> reply(dev, BAP_AMP, BAP_AMP_INST, fkt, OP_PROCESSING, result));
+            REPLIES.execute(() -> reply(dev, BAP_AMP, BAP_AMP_INST, fkt, OP_STATUS, result));
+            if (fkt == BAP_CHANGE_VOLUME) bapStatus(dev, CURRENT_VOLUME);
+            return true;
+        }
+        if ((op == 0 || op == 2) && data != null) {
+            byte[] status = data.clone();
+            if ((fkt == CONNECT || fkt == 530 || fkt == 532) && data.length >= 5) {   // Connect, InputGainOffset, DynamicRangeProcessing
+                // an array: [record, start (word), count (word), elements]; its status has the
+                // element size (3: position word, source byte) after the count
+                status = new byte[data.length + 1];
+                System.arraycopy(data, 0, status, 0, 5);
+                status[5] = 3;
+                System.arraycopy(data, 5, status, 6, data.length - 5);
+            }
+            byte[] s = status;
+            REPLIES.execute(() -> reply(dev, BAP_AMP, BAP_AMP_INST, fkt, OP_STATUS, s));
+        }
+        return true;
+    }
+
+    static final int FBLOCK_AVAILABILITY = 512;
+
+    static void bapStatus(int dev, int fkt) {
+        byte[] d;
+        switch (fkt) {
+            case FBLOCK_AVAILABILITY: case BAP_FSG_OPERATION_STATE: d = new byte[]{0}; break;
+            case BAP_FSG_SETUP: d = new byte[]{0}; break;
+            case CURRENT_VOLUME: d = bapVolume.clone(); break;
+            default: return;
+        }
+        byte[] s = d;
+        REPLIES.execute(() -> reply(dev, BAP_AMP, BAP_AMP_INST, fkt, OP_STATUS, s));
+    }
+
+    /** A reply of the CD player (from mediaserver). */
+    static void cdReply(int fkt, int op, byte[] data) {
+        REPLIES.execute(() -> reply(cdDevice, CD_PLAYER, CD_INST, fkt, (byte) op, data));
     }
 
     /** The device id the DVD player's messages were sent with (its replies carry it). */
@@ -139,7 +272,10 @@ final class Most {
             for (int[] fb : shadows) {
                 boolean amp = fb[0] == RADIO_AMPLIFIER && (fb[1] >= FIRST_SINK || fb[1] == ROUTER);
                 boolean dvd = fb[0] == DVD_PLAYER && fb[1] == DVD_INST;
-                if (!amp && !dvd) continue;
+                boolean beeper = fb[0] == BEEPER && fb[1] == BEEPER_INST;
+                boolean cd = fb[0] == CD_PLAYER && fb[1] == CD_INST
+                             || fb[0] == BAP_AMP && fb[1] == BAP_AMP_INST && "dynaudio".equals(HostMenu.SETTINGS.getProperty("amp"));
+                if (!amp && !dvd && !beeper && !cd && !Car.handles(fb[0], fb[1])) continue;
                 status.invoke(null, (byte) fb[0], (byte) fb[1], true, (short) 1);
                 up.add(Integer.toHexString(fb[0]) + "." + Integer.toHexString(fb[1]));
             }

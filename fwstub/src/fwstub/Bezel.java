@@ -49,6 +49,7 @@ final class Bezel {
 
     static double scaleX = (double) SCREEN_W / GLASS.width, scaleY = (double) SCREEN_H / GLASS.height;
     static volatile Component front;   // the photo, once shown
+    static volatile Window screen;     // the firmware's screen window, once the bezel is built
 
     /** A scripted click on the photo (photo pixels), held `ms`; or `wheel` steps there. */
     static void click(int x, int y, long ms, int wheel) {
@@ -110,6 +111,7 @@ final class Bezel {
             @Override public Dimension getPreferredSize() { return new Dimension(w, h); }
         };
         Bezel.front = front;
+        Bezel.screen = screen;
         Input input = new Input(front);
         input.screen = screen;
         front.addMouseListener(input);

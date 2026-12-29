@@ -123,11 +123,17 @@ final class Playback {
 
     /** A reply of mediaserver as the player's event (or the DVD player's MOST message). */
     static void reply(String[] r) {
-        if (r.length >= 3 && r[0].equals("most")) {
+        if (r.length >= 3 && (r[0].equals("most") || r[0].equals("cdmost"))) {   // the DVD / CD player's MOST message
             String hex = r.length > 3 ? r[3] : "";
             byte[] d = new byte[hex.length() / 2];
             for (int i = 0; i < d.length; i++) d[i] = (byte) Integer.parseInt(hex.substring(2 * i, 2 * i + 2), 16);
-            Most.dvdReply(Integer.parseInt(r[1]), Integer.parseInt(r[2]), d);
+            if (r[0].equals("most")) Most.dvdReply(Integer.parseInt(r[1]), Integer.parseInt(r[2]), d);
+            else Most.cdReply(Integer.parseInt(r[1]), Integer.parseInt(r[2]), d);
+            return;
+        }
+        if (r.length >= 3 && r[0].equals("uvoend")) {   // a voice announcement spoken: the end, with its token
+            P v = PLAYERS.get(Integer.parseInt(r[1]));
+            if (v != null) event(v, EOM, Integer.parseInt(r[2]));
             return;
         }
         if (r.length < 2) return;
@@ -165,7 +171,49 @@ final class Playback {
         if (v == volume) return;
         volume = v;
         for (Integer id : PLAYERS.keySet()) send("volume " + id + " " + v);
-        if (Media.dvd != null) send("dvdvolume " + v);
+        send("dvdvolume " + v);   // the drive's players (DVD, CD)
+    }
+
+    /** The navigation channel's volume (the amplifier's mixing sink), 0..100: the voice's. */
+    static void navVolume(short centiDb) {
+        int v = (int) Math.round(Math.max(0, Math.min(100, (centiDb + 7000) / 70.0)));
+        send("uvovolume " + v);
+    }
+
+    // ---- UVOPlayer: the navigation's voice output (vdo.viva.synthesis.uvo.UVOPlayer, static
+    // natives): create(handler, name), realize (106), start (100), stop (102), and
+    // setMediaList(player, items, token): 121 at once, 110 with the token when the list is
+    // spoken (mediaserver, Windows' speech; an empty list: at once)
+
+    static int uvoList(int id, String[] items, int token) {
+        P p = PLAYERS.get(id);
+        if (p == null) return -1;
+        event(p, LOCATOR_SET, 0);
+        if (items == null || items.length == 0) {
+            event(p, EOM, token);
+            return 0;
+        }
+        StringBuilder b = new StringBuilder("uvo " + id + " " + token + " ");
+        for (int i = 0; i < items.length; i++) {
+            if (i > 0) b.append('\u001f');
+            String it = items[i].replace('\n', ' ');
+            // a prompt's voice image: a unit path (/tffs0/...), in the sandbox
+            int hash = it.lastIndexOf('#');
+            if (it.startsWith("filecontainer:") && hash > 14)
+                it = "filecontainer:" + new File(it.substring(14, hash)).getAbsolutePath() + it.substring(hash);
+            b.append(it);
+        }
+        if (!send(b.toString())) event(p, EOM, token);
+        return 0;
+    }
+
+    /** SVOX's voices: one per language with voice prompts (/tffs0/data/speech/uvo/<llCC>). */
+    static String[] svoxVoices() {
+        String[] langs = new File("/tffs0/data/speech/uvo").list();
+        java.util.List<String> v = new java.util.ArrayList<>();
+        for (String l : langs == null ? new String[0] : langs)
+            if (l.length() == 4) v.add("svox" + l.substring(0, 2) + "-" + l.substring(2) + "16");
+        return v.toArray(new String[0]);
     }
 
     // ---- FilePlayer
@@ -227,6 +275,8 @@ final class Playback {
             case "start": {
                 int[] ap = (int[]) a[3];
                 if (ap != null && ap.length >= 4) send("video show " + ap[0] + " " + ap[1] + " " + ap[2] + " " + ap[3]);
+                videoInputOn = true;
+                send("videoinput " + videoInputPicture(videoSource));
                 break;
             }
             case "aspect": {   // adjustDisplayAspectRatio(norm, clip, aperture): the running video's new aperture
@@ -237,10 +287,62 @@ final class Playback {
             case "bounds":   // setApertureBounds(x, y, width, height): the video moved
                 send("video show " + a[2] + " " + a[3] + " " + a[4] + " " + a[5]);
                 break;
-            case "stop": send("video hide"); break;
-            case "source": Agent.note("host: video source", String.valueOf(a[2])); break;
+            case "stop":
+                videoInputOn = false;
+                send("videoinput -");
+                send("video hide");
+                break;
+            case "source":
+                videoSource = ((Number) a[2]).intValue();
+                Agent.note("host: video source", videoSource + " -> " + videoInputPicture(videoSource));
+                if (videoInputOn) send("videoinput " + videoInputPicture(videoSource));
+                break;
             default: break;
         }
+        return 0;
+    }
+
+    /**
+     * The unit's video inputs (VideoInNetwork's sources, from the firmware's configuration: 1 a
+     * second input; 2 the DVD drive; 3 the TV tuner, TV or AUX video; 5 the rear-view camera) and the
+     * pictures the host gives them (the menu's choices): the camera a webcam or a video file, TV
+     * and AUX a video file, played looping by mediaserver on the video layer. The DVD drive's is
+     * the DVD player's own. "-": none.
+     */
+    static volatile int videoSource = 2;
+    static volatile boolean videoInputOn;
+
+    static String videoInputPicture(int source) {
+        // input 3: the TV tuner's output, TV or its AV input as the tuner switched (Car.tvSource)
+        String key = source == 5 ? "rvcsource" : source == 3 ? (Car.tvSource == 0 ? "tvsource" : "auxsource") : source == 1 ? "auxsource" : null;
+        String v = key == null ? null : HostMenu.SETTINGS.getProperty(key);
+        if (v == null || v.isEmpty()) return "-";
+        if (v.equals("webcam")) return "dshow://";
+        return v.startsWith("file:") ? v.substring(5) : "-";
+    }
+
+    /** A picture chosen in the menu: shown at once if its input is on the screen. */
+    static void videoInputsChanged() {
+        if (videoInputOn) send("videoinput " + videoInputPicture(videoSource));
+    }
+
+    /**
+     * The unit's audio crossbar (vdo.cp2.media.net.xc.XCNative): the firmware connects an input to
+     * an output -- inputs (the configuration's 02.00.00.xx): 0x0e compressed audio (the file
+     * players), 0x28 the DVD drive's video audio, 0x29 its CD audio, 0x2f TV, 0x2c / 0x2d the
+     * I2S inputs; outputs (03.00.00.xx) the amplifier's and the encoder's. On the PC every player
+     * plays on its own: the drive's players (which go on playing when the unit switches to
+     * another source, as a drive does) are heard while their input is connected, muted otherwise;
+     * the file players are stopped by the firmware itself.
+     */
+    static final java.util.Map<Integer, Integer> CROSSBAR = new java.util.concurrent.ConcurrentHashMap<>();
+
+    static int crossbar(boolean connect, int input, int output) {
+        if (connect) CROSSBAR.put(output, input);
+        else CROSSBAR.remove(output, input);
+        Agent.note("host: audio crossbar", (connect ? "connect " : "disconnect ") + Integer.toHexString(input) + " -> " + Integer.toHexString(output));
+        java.util.Set<Integer> on = new java.util.HashSet<>(CROSSBAR.values());
+        send("inputs " + (on.contains(0x28) ? 1 : 0) + " " + (on.contains(0x29) ? 1 : 0));   // the drive's: DVD, CD
         return 0;
     }
 
@@ -253,6 +355,8 @@ final class Playback {
             case "vdo.mm.p2.video.VideoInRendererToUGL.adjustDisplayAspectRatio(S[I[I)I": return videoIn("aspect", a);
             case "vdo.mm.p2.video.VideoInRendererToUGL.selectVideoSource(B)I": return videoIn("source", a);
             case "vdo.mm.p2.video.VideoInRendererToUGL.isSignalPresent(Z)Z": return true;
+            case "vdo.cp2.media.net.xc.XCNative.connectEntAudio(SSZ)I": return crossbar(true, ((Number) a[2]).intValue(), ((Number) a[3]).intValue());
+            case "vdo.cp2.media.net.xc.XCNative.disconnectEntAudio(SS)I": return crossbar(false, ((Number) a[2]).intValue(), ((Number) a[3]).intValue());
             // the display's layers (vdo.awt.layer.Layer): 0 the graphics, 1 video, 2 the map; a
             // layer's native id is its key + 1; the video layer's visibility -> mediaserver. The
             // layers are there once the start sequence is over (firmware 900's media player,
@@ -262,6 +366,31 @@ final class Playback {
             case "vdo.awt.layer.Layer.setVisible(IZ)V":
                 if ((Integer) a[2] == 2) send("video layer " + ((Boolean) a[3] ? 1 : 0));
                 return null;
+            // SVOX, the speech synthesiser beside the recorded prompts: its words reach the voice
+            // player as the list's tts: entries (mediaserver speaks them), so it only has to be
+            // there: a 16 kHz voice per installed language (<name><lang>-<COUNTRY>16)
+            case "com.svox.svdo.SvoxNative.getVoices(Ljava/lang/String;Ljava/lang/String;)[Ljava/lang/String;": return svoxVoices();
+            case "com.svox.svdo.SvoxNative.createSynthesizer(Ljava/lang/String;)J": return 1L;
+            case "com.svox.svdo.SvoxNative.getServiceId(J)Ljava/lang/String;": return "SVOX";
+            case "vdo.viva.synthesis.uvo.UVOPlayer.init()I":
+            case "vdo.viva.synthesis.uvo.UVOPlayer.deinit()I": return 0;
+            case "vdo.viva.synthesis.uvo.UVOPlayer.create(ILjava/lang/String;)I": return create("voice " + a[3], (Integer) a[2]);
+            case "vdo.viva.synthesis.uvo.UVOPlayer.realize(I)I": return realize((Integer) a[2]);
+            case "vdo.viva.synthesis.uvo.UVOPlayer.deallocate(I)I":
+            case "vdo.viva.synthesis.uvo.UVOPlayer.destroy(I)I": PLAYERS.remove((Integer) a[2]); return 0;
+            case "vdo.viva.synthesis.uvo.UVOPlayer.start(I)I": {
+                P p = PLAYERS.get((Integer) a[2]);
+                if (p != null) event(p, STARTED, 0);
+                return 0;
+            }
+            case "vdo.viva.synthesis.uvo.UVOPlayer.stop(I)I": {
+                P p = PLAYERS.get((Integer) a[2]);
+                send("uvostop");
+                if (p != null) event(p, STOPPED, 0);
+                return 0;
+            }
+            case "vdo.viva.synthesis.uvo.UVOPlayer.setMediaList(I[Ljava/lang/String;I)I":
+                return uvoList((Integer) a[2], (String[]) a[3], (Integer) a[4]);
             case "vdo.mm.svc.dispatcher.JNIDispatcher.create(I)I": return 1;
             case "vdo.mm.svc.dispatcher.JNIDispatcher.destroy(I)I": return 0;
             case "vdo.mm.svc.dispatcher.JNIDispatcher.terminate(I)I": terminate(); return 0;

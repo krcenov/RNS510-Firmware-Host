@@ -140,13 +140,59 @@ public class Agent implements ClassFileTransformer {
                                                               gEnd = new jdk.internal.org.objectweb.asm.Label(),
                                                               gHandler = new jdk.internal.org.objectweb.asm.Label();
                     if (guarded) changed[0] = true;
+                    // The media player's last-user-mode restore puts back the radio presets
+                    // (LumCore.restorePresets) through the handler of the radio's virtual preset
+                    // source, which isn't there without a radio: the restore threw for every source
+                    // it restored (the CD's included), and choosing the hard disk fell back to the
+                    // CD. No preset source: no presets to restore.
+                    final boolean noPresets = name.equals("vdo/app/mmp/cus/LumCore") && mname.equals("restorePresets")
+                                              && desc.equals("(Ljava/lang/String;)V") && version < 50;
+                    if (noPresets) changed[0] = true;
+                    // The parking screen's car (VWGUICanvasOPS360) follows the parking state only
+                    // through change notices. Here its screen is made when it first opens, after the
+                    // notice that opened it, so the car stayed hidden the first time. Given its control,
+                    // it takes the state as it stands.
+                    final boolean opsCanvas = name.equals("vdo/uis/wdg/vw/VWGUICanvasOPS360") && mname.equals("setControl") && version < 50;
+                    if (opsCanvas) changed[0] = true;
                     return new MethodVisitor(Opcodes.ASM9, mv) {
+                        @Override
+                        public void visitInsn(int op) {
+                            if (opsCanvas && op == Opcodes.RETURN) {
+                                // if (m_control != null) { m_OpsRvcState = ...getOpsRvcStatus(); m_isOpsInRvcDisplayed = ...isOpsInRvcDisplayed(); }
+                                String ctl = "vdo/rns/uii/ctrls/OPSControl";
+                                jdk.internal.org.objectweb.asm.Label skip = new jdk.internal.org.objectweb.asm.Label();
+                                super.visitVarInsn(Opcodes.ALOAD, 0);
+                                super.visitFieldInsn(Opcodes.GETFIELD, name, "m_control", "L" + ctl + ";");
+                                super.visitJumpInsn(Opcodes.IFNULL, skip);
+                                super.visitVarInsn(Opcodes.ALOAD, 0);
+                                super.visitVarInsn(Opcodes.ALOAD, 0);
+                                super.visitFieldInsn(Opcodes.GETFIELD, name, "m_control", "L" + ctl + ";");
+                                super.visitMethodInsn(Opcodes.INVOKEINTERFACE, ctl, "getOpsRvcStatus", "()I", true);
+                                super.visitFieldInsn(Opcodes.PUTFIELD, name, "m_OpsRvcState", "I");
+                                super.visitVarInsn(Opcodes.ALOAD, 0);
+                                super.visitVarInsn(Opcodes.ALOAD, 0);
+                                super.visitFieldInsn(Opcodes.GETFIELD, name, "m_control", "L" + ctl + ";");
+                                super.visitMethodInsn(Opcodes.INVOKEINTERFACE, ctl, "isOpsInRvcDisplayed", "()Z", true);
+                                super.visitFieldInsn(Opcodes.PUTFIELD, name, "m_isOpsInRvcDisplayed", "Z");
+                                super.visitLabel(skip);
+                            }
+                            super.visitInsn(op);
+                        }
                         boolean screenCalls;   // a getLocationOnScreen() call rewritten (more stack)
                         boolean fontCalls;     // a getFontMetrics() call rewritten
                         boolean serverCalls;   // a ServerSocket bound to the loopback address
                         @Override
                         public void visitCode() {
                             super.visitCode();
+                            if (noPresets) {   // if (this.m_presetHandler == null) return;
+                                jdk.internal.org.objectweb.asm.Label go = new jdk.internal.org.objectweb.asm.Label();
+                                super.visitVarInsn(Opcodes.ALOAD, 0);
+                                super.visitFieldInsn(Opcodes.GETFIELD, name, "m_presetHandler",
+                                                     "Lvdo/app/mediaplayer/cus/lum/hdlrs/MetaBroadcastSituationHandler;");
+                                super.visitJumpInsn(Opcodes.IFNONNULL, go);
+                                super.visitInsn(Opcodes.RETURN);
+                                super.visitLabel(go);
+                            }
                             if (guarded) {
                                 super.visitTryCatchBlock(gStart, gEnd, gHandler, "java/lang/Throwable");
                                 super.visitLabel(gStart);
@@ -201,7 +247,7 @@ public class Agent implements ClassFileTransformer {
                                 super.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/lang/Throwable", "printStackTrace", "()V", false);
                                 super.visitInsn(Opcodes.RETURN);
                             }
-                            int more = (rules ? 2 : 0) + (screenCalls ? 5 : 0) + (fontCalls ? 1 : 0) + (guarded ? 3 : 0) + (serverCalls ? 2 : 0);
+                            int more = (rules ? 2 : 0) + (screenCalls ? 5 : 0) + (fontCalls ? 1 : 0) + (guarded ? 3 : 0) + (serverCalls ? 2 : 0) + (opsCanvas ? 2 : 0);
                             super.visitMaxs(Math.max(trace ? 6 : 0, st + more), loc);
                         }
 
@@ -310,8 +356,8 @@ public class Agent implements ClassFileTransformer {
                                 }
                             }
                             // The media application's disc list asks the DVD source whether a disc is in
-                            // (CdListController: m_dvdSource.isMediaAvailable()); without the disc sources
-                            // (Host.DRIVE_SOURCES) that source is null and the call threw -- inside the
+                            // (CdListController: m_dvdSource.isMediaAvailable()); without a disc source
+                            // that source is null and the call threw -- inside the
                             // source manager's "media analysis finished", so the media screens stayed on
                             // "System wird gestartet". No source: no disc.
                             if (version < 50 && name.startsWith("vdo/rns/app/mda/impl/hmi/CdListController") && n.equals("isMediaAvailable")
