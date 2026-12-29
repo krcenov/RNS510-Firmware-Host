@@ -866,6 +866,8 @@ Value proximity(const nav::Route& r, double along) {
     return O("ManeuverProximity", {{"maneuverDescriptionId", I(k + 1)},
                                    {"distanceToManeuverDescription", I(static_cast<int64_t>(std::max(0.0, to_m)))},
                                    {"distanceToFinalStage", I(static_cast<int64_t>(std::max(0.0, r.length - along)))},
+                                   // the way left (the route list drops the streets behind it)
+                                   {"distanceOnRoadToLastNode", I(static_cast<int64_t>(std::max(0.0, r.length - along)))},
                                    {"distanceToNextStage", I(static_cast<int64_t>(std::max(0.0, r.length - along)))},
                                    {"distanceToStages", A({O("StageDistances", {{"distanceToStage", I(static_cast<int64_t>(std::max(0.0, r.length - along)))}})})}});
 }
@@ -996,6 +998,9 @@ struct Detour {
 };
 std::map<int32_t, std::map<int32_t, Detour>> g_detours;   // guided route -> detour id -> detour
 int32_t g_next_detour = 0;
+std::atomic<int32_t> g_next_blocking{0};
+std::map<int32_t, std::vector<Pt>> g_blockings;   // a blocking's key -> its stretch's points (the HMI's blockings)
+void block_and_reroute(RouteP ro, int32_t key, double a0, double a1);
 
 // Where a message lies on a route, ahead of `from` metres along it: the jam [tail, head] in metres
 // along, its delay and the route point indices; on = false when it is not on the route.
@@ -1054,6 +1059,76 @@ OnRoute on_route(const nav::Route& R, const TrafficMsg& m, double from) {
     o.index_from = point_index(R, o.tail);
     o.index_to = point_index(R, o.head);
     return o;
+}
+
+// --- the route list: the route's streets ------------------------------------------------------
+
+struct StreetEntry {
+    std::string name;
+    double from = 0, length = 0;   // metres along the route
+    size_t step = 0;               // its first step
+    int klass = 0;                 // its lowest (most important) road class
+};
+
+// Consecutive steps of one name make an entry; unnamed bits belong to the street before them.
+std::vector<StreetEntry> street_list(const nav::Route& r) {
+    std::vector<StreetEntry> out;
+    double along = 0;
+    for (size_t i = 0; i < r.steps.size(); ++i) {
+        const nav::Step& st = r.steps[i];
+        if (!out.empty() && (st.name.empty() || st.name == out.back().name)) {
+            out.back().length += st.length;
+            out.back().klass = std::min(out.back().klass, st.klass);
+        } else {
+            StreetEntry e;
+            e.name = st.name;
+            e.from = along;
+            e.length = st.length;
+            e.step = i;
+            e.klass = st.klass;
+            out.push_back(e);
+        }
+        along += st.length;
+    }
+    return out;
+}
+
+// fromIndex..toIndex (the request's fields) of a list request, inside 0..n-1 (toIndex -1 or past the end: the rest)
+void index_range(const Value* f, const Value* t, int64_t n, int64_t& from, int64_t& to) {
+    from = f ? std::max<int64_t>(0, f->i) : 0;
+    to = t ? t->i : -1;
+    if (to < 0 || to >= n) to = n - 1;
+    if (from > to) { from = 0; to = -1; }
+}
+
+Value street_entry_value(const nav::Route& r, const StreetEntry& e) {
+    Pt mid = r.point_at(e.from + e.length / 2);
+    // the HMI (RouteListMessage): accumulatedLength is the entry's length, shown in the list;
+    // distanceOnRoadToLastNode the way left at its start (less the length: at its end, which
+    // drops the streets driven past)
+    return O("StreetListEntry", {{"accumulatedLength", I(static_cast<int64_t>(e.length))},
+                                 {"distanceOnRoadToLastNode", I(static_cast<int64_t>(r.length - e.from))},
+                                 {"cityName", S(g_addr.nearest_city(mid.lon, mid.lat).name)},
+                                 {"contextChange", E("AREA_INFO_NO_INFO")},
+                                 {"countryChanged", B(false)},
+                                 {"depth", I(0)},
+                                 {"routePathIndex", I(static_cast<int64_t>(e.step))},
+                                 {"lastSegID", I(0)},
+                                 {"length", I(static_cast<int64_t>(e.length))},
+                                 {"maxRank", I(0)},
+                                 {"minClass", I(e.klass)},
+                                 {"rampFlag", I(0)},
+                                 {"skipReason", I(0)},
+                                 {"skipToIndex", I(0)},
+                                 {"streetName", S(e.name)},
+                                 {"streetNameType", I(0)},
+                                 {"streetNameCountryCode", S("")},
+                                 {"streetNumber", S("")},
+                                 {"streetNumberType", I(0)},
+                                 {"streetNumberCountryCode", S("")},
+                                 {"streetNameToBePreferred", B(true)},
+                                 {"toBeSkipped", B(false)},
+                                 {"urbanFlag", I(0)}});
 }
 
 Value journey_route_id(int32_t journey, int32_t route, int32_t detour) {
@@ -1148,6 +1223,154 @@ std::vector<Pt> jam_points(const nav::Route& R, double along) {
         for (int64_t k = o.index_from; k <= o.index_to && k < static_cast<int64_t>(R.points.size()); ++k) out.push_back(R.points[static_cast<size_t>(k)]);
     }
     return out;
+}
+
+// --- positions on a route (the jam ahead, the blockings) ---------------------------------------
+
+struct RoutePos {
+    double along = 0, dist = 0;   // metres along the route; metres off it
+    size_t point = 0;             // the shape point before it
+};
+
+// The route's nearest point to (lat, lon).
+RoutePos nearest_on_route(const nav::Route& R, double lat, double lon) {
+    RoutePos best;
+    best.dist = 1e18;
+    double kx = std::cos(lat / kDegPerRad) * 111320.0, ky = 111320.0;
+    for (size_t k = 0; k + 1 < R.points.size(); ++k) {
+        double ax = (R.points[k].lon - lon) * kx, ay = (R.points[k].lat - lat) * ky;
+        double bx = (R.points[k + 1].lon - lon) * kx, by = (R.points[k + 1].lat - lat) * ky;
+        double dx = bx - ax, dy = by - ay, len2 = dx * dx + dy * dy;
+        double t = len2 > 0 ? std::max(0.0, std::min(1.0, -(ax * dx + ay * dy) / len2)) : 0.0;
+        double px = ax + t * dx, py = ay + t * dy, d = std::sqrt(px * px + py * py);
+        if (d < best.dist) {
+            best.dist = d;
+            best.point = k;
+            best.along = R.cum[k] + t * (R.cum[k + 1] - R.cum[k]);
+        }
+    }
+    if (R.points.size() == 1) best = RoutePos{0, 0, 0};
+    return best;
+}
+
+// A PositionOnRoute `along` metres along the route (`off` metres from the point asked about).
+Value position_on_route(const nav::Route& R, double along, double off) {
+    along = std::max(0.0, std::min(R.length, along));
+    size_t point = 0;
+    while (point + 1 < R.cum.size() && R.cum[point + 1] <= along) ++point;
+    size_t step = 0;
+    double at = 0;
+    for (; step + 1 < R.steps.size() && at + R.steps[step].length <= along; ++step) at += R.steps[step].length;
+    double step_len = step < R.steps.size() ? R.steps[step].length : 0;
+    Pt p = R.point_at(along);
+    return O("PositionOnRoute", {{"SectionId", I(0)},
+                                 {"DetourId", I(-1)},
+                                 {"Position", coordinate(p.lat, p.lon)},
+                                 {"DistanceToRoute", I(static_cast<int64_t>(off))},
+                                 {"DistanceOnRoadToLastNode", I(static_cast<int64_t>(R.length - along))},
+                                 {"IndexToShapePoint", I(static_cast<int64_t>(point))},
+                                 {"IndexToNode", I(static_cast<int64_t>(step))},
+                                 {"DistanceFromNode", I(static_cast<int64_t>(along - at))},
+                                 {"DistanceToNode", I(static_cast<int64_t>(std::max(0.0, at + step_len - along)))}});
+}
+
+// metres along the route of a PositionOnRoute (from its way left)
+double along_of(const nav::Route& R, const Value& pos) {
+    const Value* d = pos.get("DistanceOnRoadToLastNode");
+    return d ? R.length - static_cast<double>(d->i) : 0.0;
+}
+
+// the route that a route request names: the guided one if it isn't known by its handle
+RouteP route_or_guided(int32_t handle) {
+    RouteP ro = route_obj(handle);
+    if (ro) return ro;
+    std::lock_guard<std::mutex> lock(g_guidance.m);
+    return g_guidance.route;
+}
+
+constexpr int32_t kRoadwayBlockingCalculationDone = 117900320, kBlockingDescription = 117900352;
+
+// The stretch a0..a1 of route `ro` blocked (the jam ahead, a blocked segment): its points (about
+// 10 m apart, and the route's own) are kept with the blocking's key, so detours keep off them.
+// As the unit's engine does, it describes the blocking (BlockingDescription: its key and
+// locations; the HMI then lists it and asks for a detour round it, CalculateDetourReq) and ends
+// the calculation (RoadwayBlockingCalculationDone).
+void block_and_reroute(RouteP ro, int32_t key, double a0, double a1) {
+    std::vector<Pt> pts;
+    std::vector<Value> locations;
+    {
+        std::lock_guard<std::mutex> lock(ro->m);
+        const nav::Route& R = ro->route;
+        for (double a = a0; a <= a1; a += 10) pts.push_back(R.point_at(a));
+        for (size_t k = 0; k < R.points.size(); ++k)
+            if (R.cum[k] >= a0 && R.cum[k] <= a1) pts.push_back(R.points[k]);
+        for (double a : {a0, a1}) {
+            Pt p = R.point_at(a);
+            locations.push_back(O("Location", {{"locationType", E("LOCATION_COORDINATE_ON_ROAD")}, {"coordinate", coordinate(p.lat, p.lon)}}));
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_routes_mutex);
+        g_blockings[key] = pts;
+    }
+    logf("blocking %d: %.0f..%.0f m of route %d (%zu points)\n", key, a0, a1, ro->handle, pts.size());
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    notify(-1, kBlockingDescription, "BlockingDescriptionNfy",
+           O("BlockingDescriptionNfy", {{"blockedLocationList", O("BlockedLocationList", {{"blockedLocations", A(locations)},
+                                                                                         {"count", I(static_cast<int64_t>(locations.size()))},
+                                                                                         {"blockingKey", I(key)}})}}));
+    notify(-1, kRoadwayBlockingCalculationDone, "RoadwayBlockingCalculationDoneNfy",
+           O("RoadwayBlockingCalculationDoneNfy",
+             {{"status", O("RoadwayBlockingStatus", {{"key", I(key)}, {"status", E("ROADWAY_BLOCKING_CALCULATION_SUCCESS")}})}}));
+}
+
+// the points detours keep off: the jams ahead and the blocked stretches
+std::vector<Pt> avoided_points(const nav::Route& R, double along) {
+    std::vector<Pt> out = jam_points(R, along);
+    std::lock_guard<std::mutex> lock(g_routes_mutex);
+    for (const auto& kv : g_blockings) out.insert(out.end(), kv.second.begin(), kv.second.end());
+    return out;
+}
+
+// A detour taken (SelectDetourReq; CalculateDetourReq that keeps no current route: a blocking):
+// it is the guided route from here (same handle), guidance goes on along it.
+void take_detour(RouteP ro, int32_t detour) {
+    auto next = std::make_shared<RouteObj>();
+    {
+        std::lock_guard<std::mutex> lock(g_routes_mutex);
+        auto it = g_detours[ro->handle].find(detour);
+        if (it == g_detours[ro->handle].end()) return;
+        next->handle = ro->handle;
+        next->journey = ro->journey;
+        next->info = ro->info;
+        next->mode = ro->mode;
+        next->route = std::move(it->second.route);
+        next->done = next->ok = true;
+        g_detours.erase(ro->handle);
+        g_routes[next->handle] = next;
+        if (next->info) g_routes[next->info] = next;
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_guidance.m);
+        if (g_guidance.route != ro) return;
+        g_guidance.route = next;   // the old drive ends
+        g_guidance.along = 0;
+    }
+    logf("detour %d taken: route %d now %d m\n", detour, next->handle, static_cast<int>(next->route.length));
+    std::thread([next] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        notify(next->handle, kRouteSectionChanged, "RouteSectionChangedNfy",
+               O("RouteSectionChangedNfy", {{"reason", E("ROUTE_ROUTESECTION_STATUSCHANGED")},
+                                            {"routePathCalculationReason", E("ROUTEPATH_CALCULATIONREASON_DETOUR")},
+                                            {"routeSectionId", I(0)},
+                                            {"route__H", I(next->handle)},
+                                            {"routeSectionStatusSet", changed(status_fields(*next, true))}}));
+        notify(next->handle, kRouteStatusChanged, "RouteStatusChangedNfy",
+               O("RouteStatusChangedNfy", {{"route__H", I(next->handle)},
+                                           {"status", changed(status_fields(*next, false))},
+                                           {"routePathCalculationReason", E("ROUTEPATH_CALCULATIONREASON_DETOUR")}}));
+        guidance_began(next);
+    }).detach();
 }
 
 // metres per road class of a route from `from` to `to` metres along it
@@ -1847,6 +2070,71 @@ const std::map<std::string, Handler>& handlers() {
              }
              return O("GetRoadClassStatisticRsp", {{"result", O("RoadClassStatisticSummary", {{"roadClassStatistics", A(stats)}})}});
          }},
+        // the route list (Route -> Routenliste): its streets in order
+        {"GetCountStreetListReq",
+         [](const Request& r) {
+             RouteP ro = route_obj(r.handle);
+             if (!ro) return O("IntResultRsp", {{"result", I(0)}});
+             std::lock_guard<std::mutex> lock(ro->m);
+             return O("IntResultRsp", {{"result", I(static_cast<int64_t>(street_list(ro->route).size()))}});
+         }},
+        {"GetStreetListReq",
+         [](const Request& r) {
+             RouteP ro = route_obj(r.handle);
+             if (!ro) return Value();
+             std::vector<Value> entries;
+             int64_t steps = 0;
+             {
+                 std::lock_guard<std::mutex> lock(ro->m);
+                 std::vector<StreetEntry> list = street_list(ro->route);
+                 int64_t from, to;
+                 index_range(r.fields.get("fromIndex"), r.fields.get("toIndex"), static_cast<int64_t>(list.size()), from, to);
+                 for (int64_t k = from; k <= to; ++k) entries.push_back(street_entry_value(ro->route, list[static_cast<size_t>(k)]));
+                 steps = static_cast<int64_t>(ro->route.steps.size());
+             }
+             Value l = O("StreetList", {{"journeyRouteId", journey_route_id(ro->journey, ro->handle, -1)},
+                                        {"lastNodeIndex", I(steps)}, {"streetListEntries", A(entries)}});
+             return O("GetStreetListRsp", {{"result", O("StreetListSummary", {{"streetLists", A({l})}})}});
+         }},
+        // the manoeuvre list (Route -> Manoeverliste): the route's manoeuvres as guidance describes them
+        {"GetCountManeuverListReq",
+         [](const Request& r) {
+             RouteP ro = route_obj(r.handle);
+             if (!ro) return O("IntResultRsp", {{"result", I(0)}});
+             std::lock_guard<std::mutex> lock(ro->m);
+             return O("IntResultRsp", {{"result", I(static_cast<int64_t>(ro->route.maneuvers.size()))}});
+         }},
+        {"GetManeuverListReq",
+         [](const Request& r) {
+             RouteP ro = route_obj(r.handle);
+             if (!ro) return Value();
+             std::vector<Value> entries;
+             int64_t steps = 0;
+             {
+                 std::lock_guard<std::mutex> lock(ro->m);
+                 const nav::Route& rt = ro->route;
+                 int64_t from, to;
+                 index_range(r.fields.get("fromIndex"), r.fields.get("toIndex"), static_cast<int64_t>(rt.maneuvers.size()), from, to);
+                 for (int64_t k = from; k <= to; ++k)
+                     entries.push_back(O("ManeuverListEntry",
+                                         {{"routePathIndex", I(k)},
+                                          {"maneuver", maneuver_value(rt, static_cast<size_t>(k))},
+                                          {"distanceOnRoadToLastNode", I(static_cast<int64_t>(rt.length - rt.maneuvers[static_cast<size_t>(k)].at))}}));
+                 steps = static_cast<int64_t>(rt.steps.size());
+             }
+             Value l = O("ManeuverList", {{"journeyRouteId", journey_route_id(ro->journey, ro->handle, -1)},
+                                          {"lastNodeIndex", I(steps)}, {"maneuverListEntries", A(entries)}});
+             return O("GetManeuverListRsp", {{"result", O("ManeuverListSummary", {{"maneuverLists", A({l})}})}});
+         }},
+        // tolls, ferries, tunnels on the route: none known to the host
+        {"GetSpecialityListReq",
+         [](const Request& r) {
+             RouteP ro = route_obj(r.handle);
+             if (!ro) return Value();
+             Value l = O("SpecialityList", {{"journeyRouteId", journey_route_id(ro->journey, ro->handle, -1)},
+                                            {"lastNodeIndex", I(0)}, {"specialityListEntries", A({})}});
+             return O("GetSpecialityListRsp", {{"result", O("SpecialityListSummary", {{"specialityLists", A({l})}})}});
+         }},
         // no speed table of its own: the HMI then takes its built-in one (by road class)
         {"GetSpeedTableReq", [](const Request&) { return O("GetSpeedTableRsp", {{"table", Value()}}); }},
         {"GetRouteOptionsReq",
@@ -2013,12 +2301,13 @@ const std::map<std::string, Handler>& handlers() {
              }
              if (!guided || !ro->ok) return O("IntResultRsp", {{"result", I(-1)}});
              int32_t detour = ++g_next_detour;
-             std::thread([ro, along, detour] {
+             bool keep = r.fields.int_of("keepCurrent") != 0;   // 0: the detour replaces the route (a blocking)
+             std::thread([ro, along, detour, keep] {
                  Detour d;
                  d.along = along;
                  Options options;
                  options.mode = ro->mode;
-                 options.blocked = jam_points(ro->route, along);
+                 options.blocked = avoided_points(ro->route, along);
                  std::string why;
                  bool ok = g_net.route(ro->route.point_at(along), ro->route.dst, options, d.route, why);
                  logf("detour %d of route %d: %s (%zu blocked points)\n", detour, ro->handle,
@@ -2037,6 +2326,10 @@ const std::map<std::string, Handler>& handlers() {
                      std::lock_guard<std::mutex> lock(g_routes_mutex);
                      if (ok) g_detours[ro->handle][detour] = std::move(d);
                  }
+                 if (ok && !keep) {
+                     take_detour(ro, detour);
+                     return;
+                 }
                  // the firmware waits for it either way (a failed detour has no statistic: not taken)
                  traffic_notify("INFORMATION_NEW_ROUTE", on, journey_route_id(ro->journey, ro->handle, detour));
              }).detach();
@@ -2052,47 +2345,98 @@ const std::map<std::string, Handler>& handlers() {
              return O("DestroyDetourRsp");
          }},
         // the detour taken: it is the guided route from here (same handle), guidance goes on along it
+        // the jam ahead (Route -> Stau voraus) finds the car and the jam's end on the route
+        {"GetPositionOnRouteRectIndexReq",
+         [](const Request& r) {
+             RouteP ro = route_or_guided(r.handle);
+             double la0, lo0, la1, lo1;
+             if (!ro || !degrees_of(r.fields.get("topLeft"), la0, lo0) || !degrees_of(r.fields.get("bottomRight"), la1, lo1))
+                 return O("GetPositionOnRouteRsp", {{"result", A({})}});
+             std::lock_guard<std::mutex> lock(ro->m);
+             RoutePos p = nearest_on_route(ro->route, (la0 + la1) / 2, (lo0 + lo1) / 2);
+             return O("GetPositionOnRouteRsp", {{"result", A({position_on_route(ro->route, p.along, p.dist)})}});
+         }},
+        {"GetPositionOnRouteRectReq",
+         [](const Request& r) {
+             RouteP ro = route_or_guided(r.handle);
+             double la0, lo0, la1, lo1;
+             if (!ro || !degrees_of(r.fields.get("topLeft"), la0, lo0) || !degrees_of(r.fields.get("bottomRight"), la1, lo1))
+                 return O("GetPositionOnRouteRsp", {{"result", A({})}});
+             std::lock_guard<std::mutex> lock(ro->m);
+             RoutePos p = nearest_on_route(ro->route, (la0 + la1) / 2, (lo0 + lo1) / 2);
+             return O("GetPositionOnRouteRsp", {{"result", A({position_on_route(ro->route, p.along, p.dist)})}});
+         }},
+        // the point and the place `distance` metres on from it (the jam's start and end)
+        {"GetPositionOnRoutePointReq",
+         [](const Request& r) {
+             RouteP ro = route_or_guided(r.handle);
+             double lat, lon;
+             if (!ro || !degrees_of(r.fields.get("position"), lat, lon)) return O("GetPositionOnRouteRsp", {{"result", A({})}});
+             int64_t distance = r.fields.int_of("distance");
+             std::lock_guard<std::mutex> lock(ro->m);
+             RoutePos p = nearest_on_route(ro->route, lat, lon);
+             return O("GetPositionOnRouteRsp", {{"result", A({position_on_route(ro->route, p.along, p.dist),
+                                                               position_on_route(ro->route, p.along + static_cast<double>(distance), 0)})}});
+         }},
+        {"GetPositionOnRouteIndexReq",
+         [](const Request& r) {
+             RouteP ro = route_or_guided(r.handle);
+             if (!ro) return O("GetPositionOnRouteRsp", {{"result", A({})}});
+             int64_t index = r.fields.int_of("routePathIndex");
+             std::lock_guard<std::mutex> lock(ro->m);
+             double at = 0;
+             for (int64_t k = 0; k < index && k < static_cast<int64_t>(ro->route.steps.size()); ++k) at += ro->route.steps[static_cast<size_t>(k)].length;
+             return O("GetPositionOnRouteRsp", {{"result", A({position_on_route(ro->route, at, 0)})}});
+         }},
+        {"CalculateDistanceReq",
+         [](const Request& r) {
+             const Value* a = r.fields.get("firstPos");
+             const Value* b = r.fields.get("secondPos");
+             int64_t d = 0;
+             if (a && b && a->get("DistanceOnRoadToLastNode") && b->get("DistanceOnRoadToLastNode"))
+                 d = std::llabs(a->get("DistanceOnRoadToLastNode")->i - b->get("DistanceOnRoadToLastNode")->i);
+             return O("IntResultRsp", {{"result", I(d)}});
+         }},
+        // a stretch of the guided route blocked (the jam ahead, a blocking): a new route round it
+        // from the car; the HMI hears RoadwayBlockingCalculationDone, then the route's change
+        {"BlockOnRouteReq",
+         [](const Request& r) {
+             int32_t key = ++g_next_blocking;
+             RouteP ro = route_or_guided(static_cast<int32_t>(r.fields.int_of("route__H")));
+             const Value* ps = r.fields.get("positions");
+             if (!ro || !ps || ps->items.size() < 2)
+                 return O("RoadwayBlockingStatusRsp", {{"status", O("RoadwayBlockingStatus", {{"key", I(key)}, {"status", E("ROADWAY_BLOCKING_CALCULATION_FAILURE")}})}});
+             double a0, a1;
+             {
+                 std::lock_guard<std::mutex> lock(ro->m);
+                 a0 = along_of(ro->route, ps->items[0]);
+                 a1 = along_of(ro->route, ps->items[1]);
+             }
+             if (a1 < a0) std::swap(a0, a1);
+             std::thread([ro, key, a0, a1] { block_and_reroute(ro, key, a0, a1); }).detach();
+             return O("RoadwayBlockingStatusRsp", {{"status", O("RoadwayBlockingStatus", {{"key", I(key)}, {"status", E("ROADWAY_BLOCKING_CALCULATION_IN_PROGRESS")}})}});
+         }},
+        {"DeleteBlockingReq",
+         [](const Request& r) {
+             int64_t key = r.fields.int_of("key");
+             {
+                 std::lock_guard<std::mutex> lock(g_routes_mutex);
+                 g_blockings.erase(static_cast<int32_t>(key));
+             }
+             logf("blocking %d deleted\n", static_cast<int>(key));
+             // the HMI finishes the deletion when the engine reports it (then recalculates the route)
+             std::thread([key] {
+                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                 notify(-1, kRoadwayBlockingCalculationDone, "RoadwayBlockingCalculationDoneNfy",
+                        O("RoadwayBlockingCalculationDoneNfy",
+                          {{"status", O("RoadwayBlockingStatus", {{"key", I(key)}, {"status", E("ROADWAY_BLOCKING_REMOVE_SUCCESS")}})}}));
+             }).detach();
+             return O("RoadwayBlockingStatusRsp", {{"status", O("RoadwayBlockingStatus", {{"key", I(key)}, {"status", E("ROADWAY_BLOCKING_REMOVE_IN_PROGRESS")}})}});
+         }},
         {"SelectDetourReq",
          [](const Request& r) {
              RouteP ro = route_obj(r.handle);
-             if (!ro) return O("SelectDetourRsp");
-             int32_t detour = static_cast<int32_t>(r.fields.int_of("sectionDetourId"));
-             auto next = std::make_shared<RouteObj>();
-             {
-                 std::lock_guard<std::mutex> lock(g_routes_mutex);
-                 auto it = g_detours[ro->handle].find(detour);
-                 if (it == g_detours[ro->handle].end()) return O("SelectDetourRsp");
-                 next->handle = ro->handle;
-                 next->journey = ro->journey;
-                 next->info = ro->info;
-                 next->mode = ro->mode;
-                 next->route = std::move(it->second.route);
-                 next->done = next->ok = true;
-                 g_detours.erase(ro->handle);
-                 g_routes[next->handle] = next;
-                 if (next->info) g_routes[next->info] = next;
-             }
-             {
-                 std::lock_guard<std::mutex> lock(g_guidance.m);
-                 if (g_guidance.route != ro) return O("SelectDetourRsp");
-                 g_guidance.route = next;   // the old drive ends
-                 g_guidance.along = 0;
-             }
-             logf("detour %d taken: route %d now %d m\n", detour, next->handle, static_cast<int>(next->route.length));
-             std::thread([next] {
-                 std::this_thread::sleep_for(std::chrono::milliseconds(200));
-                 notify(next->handle, kRouteSectionChanged, "RouteSectionChangedNfy",
-                        O("RouteSectionChangedNfy", {{"reason", E("ROUTE_ROUTESECTION_STATUSCHANGED")},
-                                                     {"routePathCalculationReason", E("ROUTEPATH_CALCULATIONREASON_DETOUR")},
-                                                     {"routeSectionId", I(0)},
-                                                     {"route__H", I(next->handle)},
-                                                     {"routeSectionStatusSet", changed(status_fields(*next, true))}}));
-                 notify(next->handle, kRouteStatusChanged, "RouteStatusChangedNfy",
-                        O("RouteStatusChangedNfy", {{"route__H", I(next->handle)},
-                                                    {"status", changed(status_fields(*next, false))},
-                                                    {"routePathCalculationReason", E("ROUTEPATH_CALCULATIONREASON_DETOUR")}}));
-                 guidance_began(next);
-             }).detach();
+             if (ro) take_detour(ro, static_cast<int32_t>(r.fields.int_of("sectionDetourId")));
              return O("SelectDetourRsp");
          }},
         // the driver asked (the right knob): the sentence for the manoeuvre ahead
