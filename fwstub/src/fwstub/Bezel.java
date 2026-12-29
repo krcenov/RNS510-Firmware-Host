@@ -122,6 +122,8 @@ final class Bezel {
         frame.setResizable(false);
         frame.setLayout(new BorderLayout());
         frame.add(front, BorderLayout.CENTER);
+        Component cluster = ClusterView.panel();    // the instrument cluster's display, above the unit
+        if (cluster != null) frame.add(cluster, BorderLayout.NORTH);
         frame.pack();
         frame.addWindowListener(new WindowAdapter() {
             @Override public void windowClosing(WindowEvent e) { System.exit(0); }

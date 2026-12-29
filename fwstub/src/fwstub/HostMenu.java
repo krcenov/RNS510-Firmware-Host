@@ -344,6 +344,22 @@ final class HostMenu {
             Car.tv = on;   // the car's equipment: read by the unit at its next start
         });
         coding.add(tvItem);
+        CheckboxMenuItem mfl = new CheckboxMenuItem("Multifunction steering wheel (MFL)", Car.mfl);
+        mfl.addItemListener(e -> {
+            Car.mfl = e.getStateChange() == ItemEvent.SELECTED;
+            SETTINGS.setProperty("mfl", Car.mfl ? "yes" : "no");
+            save();
+            APPLY.execute(() -> Car.status(Car.SETUP, Car.CONTROL_ELEMENTS_CONFIG));   // the unit hears it at once
+        });
+        coding.add(mfl);
+        CheckboxMenuItem scc = new CheckboxMenuItem("Wiper stalk buttons (SCC)", Car.scc);
+        scc.addItemListener(e -> {
+            Car.scc = e.getStateChange() == ItemEvent.SELECTED;
+            SETTINGS.setProperty("scc", Car.scc ? "yes" : "no");
+            save();
+            APPLY.execute(() -> Car.status(Car.SETUP, Car.CONTROL_ELEMENTS_CONFIG));
+        });
+        coding.add(scc);
         Menu ampMenu = new Menu("Amplifier");
         List<CheckboxMenuItem> amps = new ArrayList<>();
         amps.add(choice(ampMenu, amps, "Built-in", "amp", "builtin", () -> Agent.note("host: amplifier", "built-in (from the next start)")));
@@ -358,6 +374,13 @@ final class HostMenu {
             Agent.note("host: phone box", (on ? "fitted" : "removed") + " (from the next start)");
         });
         coding.add(phone);
+        Menu clusterMenu = new Menu("Instrument cluster");
+        List<CheckboxMenuItem> clusters = new ArrayList<>();
+        for (String[] k : Cluster.KINDS)
+            clusters.add(choice(clusterMenu, clusters, k[1], "cluster", k[0],
+                                () -> Agent.note("host: instrument cluster", k[1] + " (from the next start)")));
+        if (SETTINGS.getProperty("cluster") == null) clusters.get(1).setState(true);
+        coding.add(clusterMenu);
         bar.add(coding);
 
         Menu car = new Menu("Car");
@@ -390,6 +413,15 @@ final class HostMenu {
             APPLY.execute(() -> Car.setReverse(on));
         });
         car.add(reverse);
+        Menu clusterPage = new Menu("Cluster page");
+        ClusterView.PAGE_ITEMS.clear();
+        for (int k = 0; k < ClusterView.PAGE_NAMES.length; k++) {
+            int inst = ClusterView.PAGE_IDS[k];
+            ClusterView.PAGE_ITEMS.add(choice(clusterPage, ClusterView.PAGE_ITEMS, ClusterView.PAGE_NAMES[k], "clusterpage",
+                                              ClusterView.PAGE_KEYS[k], () -> { Cluster.show(inst); ClusterView.repaint(); }));
+        }
+        if (SETTINGS.getProperty("clusterpage") == null) ClusterView.PAGE_ITEMS.get(0).setState(true);
+        car.add(clusterPage);
         java.awt.MenuItem warmer = new java.awt.MenuItem("Climate: warmer (left)");
         warmer.addActionListener(e -> APPLY.execute(() -> Car.changeTemperature(5)));
         car.add(warmer);

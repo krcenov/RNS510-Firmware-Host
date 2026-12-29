@@ -37,7 +37,7 @@ final class Car {
     // Vehicle
     static final int CLAMP_STATUS = 512, CAR_SPEED = 518, VEHICLE_INFO = 544, PARKING_AID_AUDIO_ATTENUATION = 550, TRUNK_LID = 561;
     // SystemSetup
-    static final int VEHICLE_TYPE = 514, EXTERNAL_SETUP_CONFIG = 515;
+    static final int VEHICLE_TYPE = 514, EXTERNAL_SETUP_CONFIG = 515, CONTROL_ELEMENTS_CONFIG = 516;
     // OpticalParkingSystem
     static final int FBLOCK_AVAILABILITY = 512, FSG_SETUP = 528, FSG_OPERATION_STATE = 529, SOUND_FRONT = 530, SOUND_REAR = 531,
                      DISTANCE_FRONT = 532, DISTANCE_REAR = 533, PRESENTATION_CONTROL = 534, APS_MUTE = 535, DISPLAY = 536,
@@ -59,6 +59,10 @@ final class Car {
     static volatile int display = 0;             // the unit's display state for the parking screen
     static volatile int response = 0;            // the unit's answer to the parking screen request (aSG_Response)
     static volatile boolean tv = "yes".equals(HostMenu.SETTINGS.getProperty("tv"));     // the TV tuner (with its AV inputs)
+    /** The cluster's control elements: a multifunction steering wheel (MFL) and the wiper stalk's
+     *  buttons (SCC, steering column control; LSS in the firmware). */
+    static volatile boolean mfl = !"no".equals(HostMenu.SETTINGS.getProperty("mfl"));
+    static volatile boolean scc = "yes".equals(HostMenu.SETTINGS.getProperty("scc"));
     static volatile int tvSource = 0;            // the tuner's source on the video output
     static volatile int tvDisplay = 0;           // TVDisplayNotification: 1 the unit shows the tuner's picture, 0 not
     static volatile int leftTemp = 220, rightTemp = 220;   // the climate's set temperatures, 1/10 degC
@@ -124,7 +128,7 @@ final class Car {
     static int[] functions(int fblock) {
         switch (fblock) {
             case VEHICLE: return new int[]{CLAMP_STATUS, CAR_SPEED, VEHICLE_INFO, PARKING_AID_AUDIO_ATTENUATION, TRUNK_LID};
-            case SETUP: return new int[]{VEHICLE_TYPE, EXTERNAL_SETUP_CONFIG};
+            case SETUP: return new int[]{VEHICLE_TYPE, EXTERNAL_SETUP_CONFIG, CONTROL_ELEMENTS_CONFIG};
             case OPS: return new int[]{FBLOCK_AVAILABILITY, FSG_SETUP, FSG_OPERATION_STATE, DISTANCE_FRONT, DISTANCE_REAR,
                                        DISTANCE_LEFT, DISTANCE_RIGHT, PRESENTATION_CONTROL, APS_MUTE, TRAILER};
             case TV: return new int[]{FBLOCK_AVAILABILITY, TV_FSG_SETUP, TV_FSG_OPERATION_STATE, TUNER_STATUS, TV_SOURCE, TUNED_PROGRAM,
@@ -156,6 +160,9 @@ final class Car {
             // class, brand, body, generation: the parking screens' car (ops CarType, keyed brand, class,
             // generation, body: "0, 3, 5, 5" = its car 1)
             if (fkt == VEHICLE_TYPE) d = new byte[]{3, 0, 5, 5, 0};
+            // the multifunction steering wheel (MFL) and the wiper stalk's buttons (SCC); the cluster
+            // manager waits for this before it talks to the cluster
+            if (fkt == CONTROL_ELEMENTS_CONFIG) d = new byte[]{(byte) (mfl ? 1 : 0), (byte) (scc ? 1 : 0)};
         } else if (fblock == OPS) {
             switch (fkt) {
                 case FBLOCK_AVAILABILITY: d = new byte[]{(byte) (pdc ? 0 : 2)}; break;

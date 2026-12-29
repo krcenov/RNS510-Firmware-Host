@@ -331,6 +331,13 @@ public class Agent implements ClassFileTransformer {
                                 changed[0] = true;   // a factory configuration is found by its XML pid (below)
                                 v = XML_PID;
                             }
+                            // the cluster manager talks to the car's cluster (ICDDeviceContext) only on
+                            // the unit's Java (vendor Wind River); elsewhere it opens its developers'
+                            // simulation window, which needs font pictures the unit doesn't have
+                            if ("java.vendor".equals(v) && name.equals("vdo/rns/app/icdmgr/std/icdset/toolkit/Environment")) {
+                                changed[0] = true;
+                                v = "fwstub.java.vendor";
+                            }
                             if ("os.name".equals(v) && !REAL_OS.contains(name)) {   // the firmware sees the unit's OS
                                 changed[0] = true;
                                 v = "fwstub.os.name";

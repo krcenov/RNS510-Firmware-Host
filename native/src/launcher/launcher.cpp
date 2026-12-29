@@ -854,7 +854,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
                         L"--add-exports", L"java.base/jdk.internal.org.objectweb.asm=ALL-UNNAMED", L"--add-exports",
                         L"java.base/jdk.internal.org.objectweb.asm.commons=ALL-UNNAMED",
                         L"-javaagent:" + R + L"fwstub.jar=" + R + L"stubs.txt", L"-Dfwstub.logfile=" + R + L"fwstub.log",
-                        L"-Dfwstub.sandbox=" + R, L"-Dfwstub.os.name=VxWorks",
+                        L"-Dfwstub.sandbox=" + R, L"-Dfwstub.os.name=VxWorks", L"-Dfwstub.java.vendor=Wind River Systems, Inc.",
                         // the unit's platform for the OSGi framework: bundles that carry their
                         // native libraries (firmware up to 2680) pick the clause for it
                         L"-Dorg.osgi.framework.os.name=VxWorks", L"-Dorg.osgi.framework.processor=ppc",
