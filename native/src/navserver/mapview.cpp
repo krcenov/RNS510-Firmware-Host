@@ -295,6 +295,8 @@ struct State {
     // the POI icons each view showed last (view pixels), for taps on the map
     struct DrawnPoi { D2D1_RECT_F r; int64_t partition; double lat, lon; };
     std::map<int32_t, std::vector<DrawnPoi>> drawn_pois;
+    std::map<int32_t, MapLayer::TrafficSign> traffic;   // by message id
+    std::string map_dir;   // the firmware's map folder (tffs0\data\map\): its traffic signs
     std::function<void(const std::string&)> log;
 };
 State g;
@@ -351,6 +353,8 @@ private:
     void draw_labels(ID2D1DeviceContext* dc, const Frame& f, float x0, float y0);
     void draw_pois(ID2D1DeviceContext* dc, const Frame& f, float x0, float y0);
     ID2D1Bitmap* poi_bitmap(ID2D1DeviceContext* dc, int64_t partition);
+    void draw_traffic(ID2D1DeviceContext* dc, const Frame& f, float x0, float y0, bool perspective);
+    ID2D1Bitmap* file_bitmap(ID2D1DeviceContext* dc, const std::string& name);
     void init_text();
     const std::string& name_of(int64_t record);
     GeometryP geometry(int layer, int64_t id, int64_t& budget);
@@ -381,6 +385,7 @@ private:
     IDWriteFactory5* dwrite_ = nullptr;
     IWICImagingFactory* wic_ = nullptr;
     std::map<int64_t, ID2D1Bitmap*> poi_bitmaps_;   // per partition (for the current target)
+    std::map<std::string, ID2D1Bitmap*> file_bitmaps_;   // the map folder's PNGs, by name
     IDWriteTextFormat* street_format_ = nullptr;
     std::map<int64_t, std::string> names_;            // eeu.rd record -> name
     std::vector<GeometryP> frame_tiles_;              // the tiles drawn in this view (their named segments)
@@ -615,6 +620,8 @@ void Renderer::render() {
         flat_size_ = {0, 0};
         for (auto& kv : poi_bitmaps_) release(kv.second);
         poi_bitmaps_.clear();
+        for (auto& kv : file_bitmaps_) release(kv.second);
+        file_bitmaps_.clear();
         release(target_);
     }
     release(dc);
@@ -920,6 +927,83 @@ void Renderer::draw_pois(ID2D1DeviceContext* dc, const Frame& f, float x0, float
     }
 }
 
+// A PNG of the firmware's map folder as a bitmap of the window's target (null if missing).
+ID2D1Bitmap* Renderer::file_bitmap(ID2D1DeviceContext* dc, const std::string& name) {
+    auto it = file_bitmaps_.find(name);
+    if (it != file_bitmaps_.end()) return it->second;
+    ID2D1Bitmap* bmp = nullptr;
+    if (wic_ && !g.map_dir.empty()) {
+        std::string path = g.map_dir + name;
+        std::wstring wpath(path.begin(), path.end());
+        IWICBitmapDecoder* dec = nullptr;
+        IWICBitmapFrameDecode* frame = nullptr;
+        IWICFormatConverter* conv = nullptr;
+        if (SUCCEEDED(wic_->CreateDecoderFromFilename(wpath.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnLoad, &dec)) &&
+            SUCCEEDED(dec->GetFrame(0, &frame)) && SUCCEEDED(wic_->CreateFormatConverter(&conv)) &&
+            SUCCEEDED(conv->Initialize(frame, GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeCustom)))
+            dc->CreateBitmapFromWicBitmap(conv, nullptr, &bmp);
+        release(conv);
+        release(frame);
+        release(dec);
+        if (!bmp && g.log) g.log("map: no " + path);
+    }
+    file_bitmaps_[name] = bmp;
+    return bmp;
+}
+
+// The traffic signs (the engine's TMC symbols): the icon ids of mappoiicons.prop TrafficInfo are
+// the map folder's sign pictures in the order of their file names, each in red (_R, on the guided
+// route) and grey (_G), over the triangle's shadow; centred on the message's location, upright.
+void Renderer::draw_traffic(ID2D1DeviceContext* dc, const Frame& f, float x0, float y0, bool perspective) {
+    static const char* const kSigns[] = {"ACCIDENT", "BAD_ROAD", "BAD_VISIBLE", "CLOSED", "DANGEROUS_VEHICLE", "DANGER",
+                                         "DEFAULT", "DEFECT", "DELAY", "GHOST", "OBSTRUCTION", "PARKING",
+                                         "PARTLY_CLOSED", "QUEUEING", "RADIO", "ROADWORK", "SEVERE", "SLIPPERY",
+                                         "SLOW", "SMOG", "STATIONARY", "VEHICLE", "WINDS"};
+    constexpr int kSignCount = static_cast<int>(sizeof kSigns / sizeof kSigns[0]);
+    constexpr double kOnRouteM = 40;   // a sign this near the guided route is on it
+    struct Sign { MapLayer::TrafficSign s; bool on_route; };
+    std::vector<Sign> signs;
+    {
+        std::lock_guard<std::mutex> lock(g.m);
+        for (const auto& kv : g.traffic) {
+            const MapLayer::TrafficSign& s = kv.second;
+            const double kx = kMPerDeg * std::cos(s.lat * kPi / 180);
+            bool on = false;
+            for (size_t k = 1; k < g.route.size() && !on; ++k) {
+                // the point's distance to the segment, in metres on a local plane
+                double ax = (g.route[k - 1].lon - s.lon) * kx, ay = (g.route[k - 1].lat - s.lat) * kMPerDeg;
+                double bx = (g.route[k].lon - s.lon) * kx, by = (g.route[k].lat - s.lat) * kMPerDeg;
+                if (std::min(ax, bx) > kOnRouteM || std::max(ax, bx) < -kOnRouteM || std::min(ay, by) > kOnRouteM ||
+                    std::max(ay, by) < -kOnRouteM)
+                    continue;
+                double dx = bx - ax, dy = by - ay, len2 = dx * dx + dy * dy;
+                double t = len2 > 0 ? std::max(0.0, std::min(1.0, -(ax * dx + ay * dy) / len2)) : 0;
+                on = std::hypot(ax + t * dx, ay + t * dy) <= kOnRouteM;
+            }
+            signs.push_back({s, on});
+        }
+    }
+    if (signs.empty()) return;
+    // the most important (lowest priority number) last, on top
+    std::sort(signs.begin(), signs.end(), [](const Sign& a, const Sign& b) { return a.s.priority > b.s.priority; });
+    ID2D1Bitmap* shadow = file_bitmap(dc, perspective ? "TMC_SHADOW_TYPE1_3D.png" : "TMC_SHADOW_TYPE1_2D.png");
+    dc->SetTransform(D2D1::Matrix3x2F::Identity());
+    for (const Sign& s : signs) {
+        D2D1_POINT_2F p;
+        if (!f.project(f.flat(s.s.lon, s.s.lat), p) || p.x < -40 || p.y < -40 || p.x > f.w + 40 || p.y > f.h + 40) continue;
+        int k = s.s.icon >= 1 && s.s.icon <= kSignCount ? s.s.icon - 1 : 6;   // else DEFAULT
+        ID2D1Bitmap* bmp = file_bitmap(dc, std::string(kSigns[k]) + (s.on_route ? "_R.png" : "_G.png"));
+        if (!bmp) continue;
+        D2D1_SIZE_F sz = bmp->GetSize();
+        const float cx = x0 + p.x, cy = y0 + p.y;
+        if (shadow) {   // the shadow falls to the lower right
+            D2D1_SIZE_F ss = shadow->GetSize();
+            dc->DrawBitmap(shadow, D2D1::RectF(cx - ss.width / 2 + 3, cy - ss.height / 2 + 3, cx + ss.width / 2 + 3, cy + ss.height / 2 + 3));
+        }
+        dc->DrawBitmap(bmp, D2D1::RectF(cx - sz.width / 2, cy - sz.height / 2, cx + sz.width / 2, cy + sz.height / 2));
+    }
+}
+
 // The firmware's label palette (Labeling/Colors/Label_custom_NN, day values).
 D2D1_COLOR_F label_colour(int index) {
     char key[64];
@@ -1203,6 +1287,7 @@ void Renderer::draw_view(ID2D1DeviceContext* dc, const ViewState& v, RECT screen
 
     draw_pois(dc, f, x0, y0);
     draw_labels(dc, f, x0, y0);
+    draw_traffic(dc, f, x0, y0, v.perspective);
 
     // the car: an arrow along its heading, at the anchor (flattened on the tilted plane)
     const float squash = v.perspective ? static_cast<float>(std::cos(kTilt * kPi / 180) * 0.5 + 0.5) : 1.0f;
@@ -1239,7 +1324,8 @@ void MapLayer::start(RoadNet* net, const FeaFile* fea, const std::string& map_co
         read_colours(map_config, g.day);
         g.night = g.day;
         size_t dir_end = map_config.find_last_of("\\/");
-        read_colours(map_config.substr(0, dir_end + 1) + "mapconfig_night.xml", g.night);
+        g.map_dir = map_config.substr(0, dir_end + 1);
+        read_colours(g.map_dir + "mapconfig_night.xml", g.night);
         g.colours = g.day;
         // the firmware's fonts: .../tffs0/data/map/mapconfig_day.xml -> .../tffs0/lib/sys/fonts/
         size_t k = map_config.find("tffs0");
@@ -1340,6 +1426,18 @@ void MapLayer::show_route(int32_t id, std::vector<Pt> points, int style, bool hi
 double metres_per_pixel(int step) {
     step = std::max(0, std::min(kMapScaleCount - 1, step));
     return map_scales()[step].denominator * kScreenHeightM / 480.0;
+}
+
+void MapLayer::traffic(const std::vector<TrafficSign>& signs) {
+    std::lock_guard<std::mutex> lock(g.m);
+    for (const TrafficSign& s : signs) g.traffic[s.id] = s;
+    g.dirty = true;
+}
+
+void MapLayer::remove_traffic(const std::vector<int32_t>& ids) {
+    std::lock_guard<std::mutex> lock(g.m);
+    for (int32_t id : ids) g.traffic.erase(id);
+    g.dirty = true;
 }
 
 void MapLayer::route(std::vector<Pt> points) {

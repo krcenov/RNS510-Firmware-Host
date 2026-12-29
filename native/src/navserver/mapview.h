@@ -76,6 +76,12 @@ public:
     // style 0 fastest (red), 1 shortest (blue), 2 economic (orange); highlighted drawn above the
     // others; empty: hidden.
     void show_route(int32_t id, std::vector<Pt> points, int style, bool highlighted);
+    // Traffic messages on the map (AddMapTrafficInformationReq): the firmware's TMC sign (icon
+    // 1..23 of mappoiicons.prop TrafficInfo) at the message's location, red where it lies on the
+    // guided route, grey elsewhere; a lower priority number drawn on top.
+    struct TrafficSign { int32_t id; int icon; int priority; double lat, lon; };
+    void traffic(const std::vector<TrafficSign>& signs);
+    void remove_traffic(const std::vector<int32_t>& ids);
     // What is under a tap on a view (PickItemsReq): the POI icons drawn within radius
     // pixels of (x, y) in the view, nearest first.
     struct Picked { int64_t partition; double lat, lon; };

@@ -411,7 +411,8 @@ void RoadNet::begin(int variant, const Options& o, Key src, Key dst, const doubl
     double inf[kLayers];
     for (int k = 0; k < kLayers; ++k) inf[k] = std::numeric_limits<double>::infinity();
     rc_router_begin(router_, variant, o.mode, o.avoid_motorways, o.avoid_ferries, o.avoid_tolls, radii ? radii : inf, src.first,
-                    src.second, dst.first, dst.second, limit_m, max_expanded, kBlockPenalty, nullptr, 0, nullptr, 0);
+                    src.second, dst.first, dst.second, limit_m, max_expanded, kBlockPenalty,
+                    blocked_xy_.empty() ? nullptr : blocked_xy_.data(), static_cast<int64_t>(blocked_xy_.size() / 2), nullptr, 0);
 }
 
 bool RoadNet::path_steps(std::vector<Step>& steps) {
@@ -509,6 +510,27 @@ int RoadNet::degree(Key k, int layer) {
 
 bool RoadNet::route(Pt from, Pt to, const Options& opts, Route& out, std::string& why) {
     std::lock_guard<std::mutex> lock(mutex_);
+    // blocked stretches: their junctions for the detailed layer (a road between two of them), and
+    // their points for the generalized layers (a road running along them)
+    struct Unblock {
+        RoadNet* n;
+        ~Unblock() {
+            if (n->blocked_xy_.empty()) return;
+            n->blocked_xy_.clear();
+            rc_rtiles_set_blocked(n->rt_, nullptr, 0);
+        }
+    } unblock{this};
+    if (!opts.blocked.empty()) {
+        std::vector<double> lonlat;
+        for (const Pt& p : opts.blocked) {
+            Key k = key_of(p);
+            blocked_xy_.push_back(k.first);
+            blocked_xy_.push_back(k.second);
+            lonlat.push_back(p.lon);
+            lonlat.push_back(p.lat);
+        }
+        rc_rtiles_set_blocked(rt_, lonlat.data(), static_cast<int64_t>(opts.blocked.size()));
+    }
     std::vector<Step> steps;
     if (!leg(from, to, opts, 1.0, steps)) {
         steps.clear();

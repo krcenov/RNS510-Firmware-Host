@@ -53,6 +53,9 @@ using TileP = std::shared_ptr<Tile>;
 struct Options {
     int mode = 0;   // 0 fastest, 1 shortest, 2 economic
     bool avoid_motorways = false, avoid_ferries = false, avoid_tolls = false;
+    // roads to keep off where there is a way round (traffic jams): the stretches' points, a few
+    // metres apart; their roads cost kBlockPenalty times as much
+    std::vector<Pt> blocked;
 };
 
 struct Step {
@@ -140,6 +143,7 @@ private:
     rc_rtiles* rt_ = nullptr;
     rc_router* router_ = nullptr;
     std::mutex mutex_;   // one search at a time
+    std::vector<int64_t> blocked_xy_;   // the search's blocked junctions (x, y pairs)
     std::map<std::pair<int, int64_t>, std::list<TileP>::iterator> cache_;
     std::list<TileP> lru_;
     std::mutex draw_mutex_;

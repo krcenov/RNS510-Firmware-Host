@@ -483,6 +483,7 @@ bool has_listener(int32_t handle, int32_t aspect) {
 
 // aspect ids (vdo/nav/api/*/aspect/*Aspect.ID)
 constexpr int32_t kRouteStatusChanged = 50398464, kRouteSectionChanged = 50398208, kJourneyStatusChanged = 50397952;
+constexpr int32_t kJourneysChanged = 50397440;   // the journey model: JourneyModelJourneysChangedAspect
 constexpr int32_t kGuidanceActiveChanged = 33817088, kGuidanceStatusChanged = 33817600, kManeuverChanged = 33818112;
 constexpr int32_t kManeuverProximityChanged = 33817856;
 constexpr int32_t kManeuverTriggerChanged = 33818704;
@@ -698,6 +699,21 @@ void fit_overview(int32_t view) {
     });
 }
 
+// a MapTrafficInformation's sign: message id, icon, priority, first location (radians)
+MapLayer::TrafficSign traffic_sign(const Value& m) {
+    MapLayer::TrafficSign s{static_cast<int32_t>(m.int_of("msgID")), static_cast<int>(m.int_of("catID")),
+                            static_cast<int>(m.int_of("catPriority")), 0, 0};
+    const Value* at = m.get("locations");
+    if (at && !at->items.empty() && !at->items[0].null()) {
+        const Value& c = at->items[0];
+        const Value* lat = c.get("latitude");
+        const Value* lon = c.get("longitude");
+        s.lat = lat ? lat->d * kDegPerRad : 0;
+        s.lon = lon ? lon->d * kDegPerRad : 0;
+    }
+    return s;
+}
+
 // a route's status: in progress, fully available, or an error
 Value status_fields(RouteObj& r, bool section) {
     bool done, ok;
@@ -733,6 +749,7 @@ Value changed(Value v) {
 }
 
 void guidance_began(RouteP r);
+void traffic_on_new_route(RouteP r);
 
 // A route's calculation: on a worker thread; its listeners hear when it is done.
 void calculate(RouteP r, Pt from, Pt to) {
@@ -948,6 +965,211 @@ void guidance_began(RouteP r) {
             }
         }
     }).detach();
+    traffic_on_new_route(r);
+}
+
+// --- traffic: the engine's assessment of the messages, and detours ----------------------------
+//
+// The firmware hands the engine each traffic message (AddTrafficInformationReq: its location and
+// length) and keeps it while the engine has it assessed: TrafficSituationChangedNfy NEW, with
+// the guided route's details when the message lies on it (the jam's length and delay on the route,
+// how far ahead) -- its dynamic route then weighs the delay. Past its threshold it asks for a
+// detour (CalculateDetourReq): here a route from the car to the destination that keeps off the
+// jams, announced as a new route under the detour's id (TrafficSituationChangedNfy NEW_ROUTE with
+// the messages on it); the firmware compares both by their road classes
+// (GetRoadClassStatisticReq) and selects the detour (SelectDetourReq; with "TMC auto" itself,
+// else after asking), which becomes the guided route.
+
+struct TrafficMsg {
+    int64_t id = 0, version = 0;
+    double lat = 0, lon = 0;   // the location: the jam's head (degrees)
+    int length = 0;            // metres
+    int event = 0;             // ALERT-C event
+    double heading = std::nan("");   // the route's direction there, once seen on the guided route
+};
+std::mutex g_traffic_m;
+std::map<int64_t, TrafficMsg> g_traffic;
+
+struct Detour {
+    nav::Route route;
+    double along = 0;   // where the car was on the guided route when it was calculated
+};
+std::map<int32_t, std::map<int32_t, Detour>> g_detours;   // guided route -> detour id -> detour
+int32_t g_next_detour = 0;
+
+// Where a message lies on a route, ahead of `from` metres along it: the jam [tail, head] in metres
+// along, its delay and the route point indices; on = false when it is not on the route.
+struct OnRoute {
+    bool on = false;
+    double head = 0, tail = 0, heading = 0;
+    Pt tail_pt{};   // where the jam begins
+    int delay = 0;
+    int64_t index_from = 0, index_to = 0;
+};
+
+// the speed in a jam of this kind (km/h): stationary, queuing, accident, roadworks, else slow
+double jam_kmh(int event) {
+    switch (event) {
+        case 101: return 5;
+        case 108: return 15;
+        case 201: return 10;
+        case 701: return 20;
+        default: return 15;
+    }
+}
+
+int64_t point_index(const nav::Route& R, double along) {
+    auto it = std::lower_bound(R.cum.begin(), R.cum.end(), along);
+    return std::min<int64_t>(static_cast<int64_t>(it - R.cum.begin()), static_cast<int64_t>(R.points.size()) - 1);
+}
+
+OnRoute on_route(const nav::Route& R, const TrafficMsg& m, double from) {
+    constexpr double kNearM = 50;   // the location this near the route is on it
+    OnRoute o;
+    const double kx = 111320.0 * std::cos(m.lat / kDegPerRad);
+    double best = kNearM, at = -1, heading = 0;
+    for (size_t k = 1; k < R.points.size() && k < R.cum.size(); ++k) {
+        if (R.cum[k] < from) continue;
+        const Pt &a = R.points[k - 1], &b = R.points[k];
+        double ax = (a.lon - m.lon) * kx, ay = (a.lat - m.lat) * 111320.0, bx = (b.lon - m.lon) * kx, by = (b.lat - m.lat) * 111320.0;
+        double dx = bx - ax, dy = by - ay, len2 = dx * dx + dy * dy;
+        double t = len2 > 0 ? std::max(0.0, std::min(1.0, -(ax * dx + ay * dy) / len2)) : 0;
+        double d = std::hypot(ax + t * dx, ay + t * dy);
+        if (d >= best) continue;
+        double hd = std::atan2(dx, dy) * kDegPerRad;   // degrees from north
+        // the other carriageway (the message's direction is the guided route's) does not count
+        if (!std::isnan(m.heading) && std::fabs(std::remainder(hd - m.heading, 360.0)) > 60) continue;
+        best = d;
+        at = R.cum[k - 1] + t * (R.cum[k] - R.cum[k - 1]);
+        heading = hd;
+    }
+    if (at < 0 || at < from) return o;
+    o.on = true;
+    o.head = at;
+    o.tail = std::max(from, at - m.length);
+    o.tail_pt = R.point_at(o.tail);
+    o.heading = heading;
+    double free_s = R.time_at(o.head) - R.time_at(o.tail);
+    o.delay = static_cast<int>(std::max(0.0, (o.head - o.tail) / (jam_kmh(m.event) / 3.6) - free_s));
+    o.index_from = point_index(R, o.tail);
+    o.index_to = point_index(R, o.head);
+    return o;
+}
+
+Value journey_route_id(int32_t journey, int32_t route, int32_t detour) {
+    return O("JourneyRouteId", {{"journeyId", I(journey)}, {"routeId", I(route)}, {"routeSectionId", I(0)}, {"routeSectionDetourId", I(detour)}});
+}
+
+// The message's situation: assessed, with the details of each route it lies on.
+Value situation(const TrafficMsg& m, const std::vector<std::pair<Value, OnRoute>>& on, double car_along) {
+    std::vector<Value> details;
+    int delay = 0;
+    for (const auto& r : on) {
+        delay = std::max(delay, r.second.delay);
+        details.push_back(O("TrafficSituationDetails",
+                            {{"route", r.first},
+                             {"onRouteInformation", O("OnRouteInformation", {{"DelayOfTrafficInformationOnRouteIgnoredForDetour", B(false)},
+                                                                             {"affectedLengthOnRouteInMeters", I(static_cast<int64_t>(r.second.head - r.second.tail))},
+                                                                             {"delayOnRouteInSeconds", I(r.second.delay)},
+                                                                             {"delayOnRouteDeltaInSeconds", I(0)},
+                                                                             {"distanceToTrafficEventOnRouteInMeters", I(static_cast<int64_t>(std::max(0.0, r.second.tail - car_along)))},
+                                                                             {"exitDistance", I(-1)},
+                                                                             {"exitPosition", coordinate(r.second.tail_pt.lat, r.second.tail_pt.lon)},
+                                                                             {"routePathIndexFrom", I(r.second.index_from)},
+                                                                             {"routePathIndexTo", I(r.second.index_to)},
+                                                                             {"lastExit", B(false)},
+                                                                             {"routePathId", I(0)}})}}));
+    }
+    return O("TrafficSituation", {{"trafficMessageId", I(m.id)},
+                                  {"versionNumber", I(m.version)},
+                                  {"assessmentStatus", E("RESOLVED")},
+                                  {"carInJam", B(false)},
+                                  {"delayInSeconds", I(delay)},
+                                  {"TrafficSituationDetails", A(details)}});
+}
+
+void traffic_notify(const char* reason, std::vector<Value> situations, Value route = Value()) {
+    notify(-1, kTrafficSituationChanged, "TrafficSituationChangedNfy",
+           O("TrafficSituationChangedNfy", {{"trafficSituationReason", E(reason)},
+                                            {"currentCarPosition", coordinate(g_car.lat, g_car.lon)},   // the listeners read it
+                                            {"routeNewOrDeleted", route},
+                                            {"trafficSituationArray", A(std::move(situations))}}));
+}
+
+// A message's situation on the guided route (if any); the first sighting fixes its direction.
+Value guided_situation(TrafficMsg& m) {
+    RouteP g;
+    double along = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_guidance.m);
+        g = g_guidance.route;
+        along = g_guidance.along;
+    }
+    std::vector<std::pair<Value, OnRoute>> on;
+    if (g && g->ok) {
+        OnRoute o = on_route(g->route, m, along);
+        if (o.on) {
+            if (std::isnan(m.heading)) m.heading = o.heading;
+            on.push_back({journey_route_id(g->journey, g->handle, -1), o});
+        }
+    }
+    return situation(m, on, along);
+}
+
+// A new guided route (guidance began, a detour taken): every message assessed again for it.
+void traffic_on_new_route(RouteP r) {
+    std::thread([r] {
+        std::vector<int64_t> ids;
+        {
+            std::lock_guard<std::mutex> lock(g_traffic_m);
+            for (const auto& kv : g_traffic) ids.push_back(kv.first);
+        }
+        for (int64_t id : ids) {
+            Value s;
+            {
+                std::lock_guard<std::mutex> lock(g_traffic_m);
+                auto it = g_traffic.find(id);
+                if (it == g_traffic.end()) continue;
+                s = guided_situation(it->second);
+            }
+            traffic_notify("INFORMATION_UPDATE", {s});   // one message per notification
+        }
+    }).detach();
+}
+
+// The jams on the guided route ahead of the car: their stretches' points, about 10 m apart.
+std::vector<Pt> jam_points(const nav::Route& R, double along) {
+    std::vector<Pt> out;
+    std::lock_guard<std::mutex> lock(g_traffic_m);
+    for (const auto& kv : g_traffic) {
+        OnRoute o = on_route(R, kv.second, along);
+        if (!o.on) continue;
+        for (double a = o.tail; a <= o.head; a += 10) out.push_back(R.point_at(a));
+        for (int64_t k = o.index_from; k <= o.index_to && k < static_cast<int64_t>(R.points.size()); ++k) out.push_back(R.points[static_cast<size_t>(k)]);
+    }
+    return out;
+}
+
+// metres per road class of a route from `from` to `to` metres along it
+void class_lengths(const nav::Route& R, double from, double to, std::map<int, double>& out) {
+    double at = 0;
+    for (const Step& st : R.steps) {
+        double a = std::max(at, from), b = std::min(at + st.length, to);
+        if (b > a) out[st.klass] += b - a;
+        at += st.length;
+    }
+}
+
+Value class_statistic(const std::map<int, double>& by_class, Value id) {
+    std::vector<Value> entries;
+    for (const auto& c : by_class) {
+        std::string cls = g_proto.enum_name("vdo.nav.api.shared.types.db.RoadClass", c.first);
+        if (cls.empty()) cls = "ROAD_CLASS_MISC";
+        entries.push_back(O("RoadClassStatisticEntry", {{"roadClass", E(cls.c_str())},
+                                                        {"roadRank", E("ROAD_RANK_0")},
+                                                        {"roadClassLength", I(static_cast<int64_t>(c.second + 0.5))}}));
+    }
+    return O("RoadClassStatistic", {{"journeyRouteId", id}, {"country", S("")}, {"roadClassStatisticEntries", A(entries)}, {"waypointID", I(-1)}});
 }
 
 // --- map views ------------------------------------------------------------------------------
@@ -1126,6 +1348,8 @@ const std::map<std::string, Handler>& handlers() {
              if (r.fields.str_of("navMediaType") == "NAV_MEDIA_TYPE_HDD") return O("GetMediaInfoRsp", {{"mediaInfo", media_info_hdd()}});
              return O("GetMediaInfoRsp", {{"mediaInfo", O("NavMediaInfo")}});
          }},
+        // the media navigation uses: the hard disk (the traffic client reads its database version)
+        {"GetCurrentMediaTypeReq", [](const Request&) { return O("NavMediaTypeRsp", {{"navMediaType", E("NAV_MEDIA_TYPE_HDD")}}); }},
 
         // the car's position: GPS 3D fix, on a street
         {"GetGpsPositionReq", [](const Request&) { return O("GetPositionRsp", {{"position", car_position()}}); }},
@@ -1404,6 +1628,35 @@ const std::map<std::string, Handler>& handlers() {
              g_map.poi_partitions(parts);
              return Value();
          }},
+        // traffic messages on the map (MapTMSClientImpl: the assessed messages, their sign -- the
+        // icon id of mappoiicons.prop -- priority and location in radians)
+        {"AddMapTrafficInformationBulkReq",
+         [](const Request& r) {
+             const Value* list = r.fields.get("messages");
+             std::vector<MapLayer::TrafficSign> signs;
+             for (const Value& m : list ? list->items : std::vector<Value>()) signs.push_back(traffic_sign(m));
+             g_map.traffic(signs);
+             return Value();
+         }},
+        {"AddMapTrafficInformationReq",
+         [](const Request& r) {
+             const Value* m = r.fields.get("message");
+             if (m && !m->null()) g_map.traffic({traffic_sign(*m)});
+             return Value();
+         }},
+        {"RemoveMapTrafficInformationBulkReq",
+         [](const Request& r) {
+             const Value* list = r.fields.get("msgIDs");
+             std::vector<int32_t> ids;
+             for (const Value& v : list ? list->items : std::vector<Value>()) ids.push_back(static_cast<int32_t>(v.i));
+             g_map.remove_traffic(ids);
+             return Value();
+         }},
+        {"RemoveMapTrafficInformationReq",
+         [](const Request& r) {
+             g_map.remove_traffic({static_cast<int32_t>(r.fields.int_of("msgID"))});
+             return Value();
+         }},
         // the scale unit set: the map configuration's listeners hear that the scales changed and
         // fetch them again (MapConfigZoomTableControlAdapter builds the zoom button's table from them)
         {"SetScaleUnitReq",
@@ -1522,6 +1775,13 @@ const std::map<std::string, Handler>& handlers() {
              g_journey_mode[h] = single;
              logf("journey %d: to %.5f, %.5f (%zu stages; %s; alternatives %s)\n", h, dest.lat, dest.lon,
                   stages ? stages->items.size() : 0, option_of_mode(single), names.c_str());
+             // the journey model's listeners hear of it (the traffic client keeps its id for the
+             // guided route's traffic details)
+             std::thread([h] {
+                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                 notify(g_journey_model, kJourneysChanged, "JourneyModelJourneysChangedNfy",
+                        O("JourneyModelJourneysChangedNfy", {{"reason", E("JOURNEYMODEL_JOURNEY_ADDED")}, {"journey__H", I(h)}}));
+             }).detach();
              return O("CreateJourneyRsp", {{"result__H", I(h)}});
          }},
         // the route, and with "alternatives" (the HMI's alternative routes) as many more, at most
@@ -1574,21 +1834,18 @@ const std::map<std::string, Handler>& handlers() {
              std::map<int, double> by_class;
              {
                  std::lock_guard<std::mutex> lock(ro->m);
-                 for (const Step& st : ro->route.steps) by_class[st.klass] += st.length;
+                 class_lengths(ro->route, 0, ro->route.length, by_class);
              }
-             std::vector<Value> entries;
-             for (const auto& c : by_class) {
-                 std::string cls = g_proto.enum_name("vdo.nav.api.shared.types.db.RoadClass", c.first);
-                 if (cls.empty()) cls = "ROAD_CLASS_MISC";
-                 entries.push_back(O("RoadClassStatisticEntry", {{"roadClass", E(cls.c_str())},
-                                                                 {"roadRank", E("ROAD_RANK_0")},
-                                                                 {"roadClassLength", I(static_cast<int64_t>(c.second + 0.5))}}));
+             std::vector<Value> stats{class_statistic(by_class, journey_route_id(ro->journey, ro->handle, -1))};
+             // its detours (the dynamic route compares them): the part driven, then the detour
+             std::lock_guard<std::mutex> lock(g_routes_mutex);
+             for (const auto& kv : g_detours[ro->handle]) {
+                 std::map<int, double> d;
+                 class_lengths(ro->route, 0, kv.second.along, d);
+                 class_lengths(kv.second.route, 0, kv.second.route.length, d);
+                 stats.push_back(class_statistic(d, journey_route_id(ro->journey, ro->handle, kv.first)));
              }
-             Value id = O("JourneyRouteId", {{"journeyId", I(ro->journey)}, {"routeId", I(ro->handle)},
-                                             {"routeSectionId", I(0)}, {"routeSectionDetourId", I(-1)}});
-             Value stat = O("RoadClassStatistic", {{"journeyRouteId", id}, {"country", S("")},
-                                                   {"roadClassStatisticEntries", A(entries)}, {"waypointID", I(-1)}});
-             return O("GetRoadClassStatisticRsp", {{"result", O("RoadClassStatisticSummary", {{"roadClassStatistics", A({stat})}})}});
+             return O("GetRoadClassStatisticRsp", {{"result", O("RoadClassStatisticSummary", {{"roadClassStatistics", A(stats)}})}});
          }},
         // no speed table of its own: the HMI then takes its built-in one (by road class)
         {"GetSpeedTableReq", [](const Request&) { return O("GetSpeedTableRsp", {{"table", Value()}}); }},
@@ -1667,6 +1924,10 @@ const std::map<std::string, Handler>& handlers() {
                  std::lock_guard<std::mutex> lock(g_guidance.m);
                  g_guidance.route.reset();
              }
+             {
+                 std::lock_guard<std::mutex> lock(g_routes_mutex);
+                 g_detours.clear();
+             }
              g_map.route({});
              std::thread([] {
                  notify(g_guidance_model, kGuidanceActiveChanged, "GuidanceActiveChangedNfy",
@@ -1677,23 +1938,162 @@ const std::map<std::string, Handler>& handlers() {
              return Value();
          }},
         // a traffic message for the engine to place (the firmware sends point locations with their
-        // coordinates): assessed as resolved, so the traffic screens list it. The map and the
-        // routing don't use it yet.
+        // coordinates): assessed as resolved -- the traffic screens list it -- with its details on
+        // the guided route
         {"AddTrafficInformationReq",
          [](const Request& r) {
              const Value* m = r.fields.get("tiMsg");
-             int64_t id = m ? m->int_of("tiMsgID") : 0, version = m ? m->int_of("versionNumber") : 0;
-             std::thread([id, version] {
+             if (!m || m->null()) return Value();
+             TrafficMsg t;
+             t.id = m->int_of("tiMsgID");
+             t.version = m->int_of("versionNumber");
+             const Value* loc = m->get("tiLocationDescription");
+             const Value* codes = loc ? loc->get("locationCodes") : nullptr;
+             const Value* list = codes ? codes->get("InfoList") : nullptr;
+             if (list && !list->items.empty()) {
+                 t.lat = list->items[0].int_of("latitude") / 1e5;
+                 t.lon = list->items[0].int_of("longitude") / 1e5;
+             }
+             const Value* ev = m->get("tiEventDescription");
+             const Value* evc = ev ? ev->get("eventCodes") : nullptr;
+             const Value* evl = evc ? evc->get("EventList") : nullptr;
+             if (evl && !evl->items.empty()) t.event = static_cast<int>(evl->items[0].i);
+             const Value* cost = m->get("tiCostDescription");
+             t.length = cost ? static_cast<int>(cost->int_of("totalLength")) : 0;
+             {
+                 std::lock_guard<std::mutex> lock(g_traffic_m);
+                 auto old = g_traffic.find(t.id);
+                 if (old != g_traffic.end()) t.heading = old->second.heading;
+                 g_traffic[t.id] = t;
+             }
+             int64_t id = t.id;
+             std::thread([id] {
                  std::this_thread::sleep_for(std::chrono::milliseconds(300));
-                 notify(-1, kTrafficSituationChanged, "TrafficSituationChangedNfy",
-                        O("TrafficSituationChangedNfy",
-                          {{"trafficSituationReason", E("INFORMATION_UPDATE_ASSESSMENT")},
-                           {"currentCarPosition", coordinate(g_car.lat, g_car.lon)},   // the listeners read it
-                           {"trafficSituationArray", A({O("TrafficSituation", {{"trafficMessageId", I(id)},
-                                                                                {"versionNumber", I(version)},
-                                                                                {"assessmentStatus", E("RESOLVED")}})})}}));
+                 Value s;
+                 {
+                     std::lock_guard<std::mutex> lock(g_traffic_m);
+                     auto it = g_traffic.find(id);
+                     if (it == g_traffic.end()) return;
+                     s = guided_situation(it->second);
+                 }
+                 traffic_notify("INFORMATION_NEW", {s});
              }).detach();
              return Value();
+         }},
+        // the message gone: no longer assessed
+        {"RemoveTrafficInformationReq",
+         [](const Request& r) {
+             int64_t id = r.fields.int_of("tiMsgID"), version = 0;
+             {
+                 std::lock_guard<std::mutex> lock(g_traffic_m);
+                 auto it = g_traffic.find(id);
+                 if (it != g_traffic.end()) {
+                     version = it->second.version;
+                     g_traffic.erase(it);
+                 }
+             }
+             std::thread([id, version] {
+                 std::this_thread::sleep_for(std::chrono::milliseconds(300));
+                 traffic_notify("INFORMATION_DELETE", {O("TrafficSituation", {{"trafficMessageId", I(id)},
+                                                                              {"versionNumber", I(version)},
+                                                                              {"assessmentStatus", E("NOT_ASSESSED")}})});
+             }).detach();
+             return Value();
+         }},
+        // a detour for the guided route: from the car to the destination, off the jams on it
+        {"CalculateDetourReq",
+         [](const Request& r) {
+             RouteP ro = route_obj(r.handle);
+             double along = 0;
+             bool guided;
+             {
+                 std::lock_guard<std::mutex> lock(g_guidance.m);
+                 guided = ro && g_guidance.route == ro;
+                 along = g_guidance.along;
+             }
+             if (!guided || !ro->ok) return O("IntResultRsp", {{"result", I(-1)}});
+             int32_t detour = ++g_next_detour;
+             std::thread([ro, along, detour] {
+                 Detour d;
+                 d.along = along;
+                 Options options;
+                 options.mode = ro->mode;
+                 options.blocked = jam_points(ro->route, along);
+                 std::string why;
+                 bool ok = g_net.route(ro->route.point_at(along), ro->route.dst, options, d.route, why);
+                 logf("detour %d of route %d: %s (%zu blocked points)\n", detour, ro->handle,
+                      ok ? (std::to_string(static_cast<int>(d.route.length)) + " m, " + std::to_string(static_cast<int>(d.route.time)) + " s").c_str()
+                         : why.c_str(),
+                      options.blocked.size());
+                 std::vector<Value> on;
+                 if (ok) {
+                     std::lock_guard<std::mutex> lock(g_traffic_m);
+                     for (auto& kv : g_traffic) {
+                         OnRoute o = on_route(d.route, kv.second, 0);
+                         if (o.on) on.push_back(situation(kv.second, {{journey_route_id(ro->journey, ro->handle, detour), o}}, 0));
+                     }
+                 }
+                 {
+                     std::lock_guard<std::mutex> lock(g_routes_mutex);
+                     if (ok) g_detours[ro->handle][detour] = std::move(d);
+                 }
+                 // the firmware waits for it either way (a failed detour has no statistic: not taken)
+                 traffic_notify("INFORMATION_NEW_ROUTE", on, journey_route_id(ro->journey, ro->handle, detour));
+             }).detach();
+             return O("IntResultRsp", {{"result", I(detour)}});
+         }},
+        {"DestroyDetourReq",
+         [](const Request& r) {
+             RouteP ro = route_obj(r.handle);
+             if (ro) {
+                 std::lock_guard<std::mutex> lock(g_routes_mutex);
+                 g_detours[ro->handle].erase(static_cast<int32_t>(r.fields.int_of("sectionDetourId")));
+             }
+             return O("DestroyDetourRsp");
+         }},
+        // the detour taken: it is the guided route from here (same handle), guidance goes on along it
+        {"SelectDetourReq",
+         [](const Request& r) {
+             RouteP ro = route_obj(r.handle);
+             if (!ro) return O("SelectDetourRsp");
+             int32_t detour = static_cast<int32_t>(r.fields.int_of("sectionDetourId"));
+             auto next = std::make_shared<RouteObj>();
+             {
+                 std::lock_guard<std::mutex> lock(g_routes_mutex);
+                 auto it = g_detours[ro->handle].find(detour);
+                 if (it == g_detours[ro->handle].end()) return O("SelectDetourRsp");
+                 next->handle = ro->handle;
+                 next->journey = ro->journey;
+                 next->info = ro->info;
+                 next->mode = ro->mode;
+                 next->route = std::move(it->second.route);
+                 next->done = next->ok = true;
+                 g_detours.erase(ro->handle);
+                 g_routes[next->handle] = next;
+                 if (next->info) g_routes[next->info] = next;
+             }
+             {
+                 std::lock_guard<std::mutex> lock(g_guidance.m);
+                 if (g_guidance.route != ro) return O("SelectDetourRsp");
+                 g_guidance.route = next;   // the old drive ends
+                 g_guidance.along = 0;
+             }
+             logf("detour %d taken: route %d now %d m\n", detour, next->handle, static_cast<int>(next->route.length));
+             std::thread([next] {
+                 std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                 notify(next->handle, kRouteSectionChanged, "RouteSectionChangedNfy",
+                        O("RouteSectionChangedNfy", {{"reason", E("ROUTE_ROUTESECTION_STATUSCHANGED")},
+                                                     {"routePathCalculationReason", E("ROUTEPATH_CALCULATIONREASON_DETOUR")},
+                                                     {"routeSectionId", I(0)},
+                                                     {"route__H", I(next->handle)},
+                                                     {"routeSectionStatusSet", changed(status_fields(*next, true))}}));
+                 notify(next->handle, kRouteStatusChanged, "RouteStatusChangedNfy",
+                        O("RouteStatusChangedNfy", {{"route__H", I(next->handle)},
+                                                    {"status", changed(status_fields(*next, false))},
+                                                    {"routePathCalculationReason", E("ROUTEPATH_CALCULATIONREASON_DETOUR")}}));
+                 guidance_began(next);
+             }).detach();
+             return O("SelectDetourRsp");
          }},
         // the driver asked (the right knob): the sentence for the manoeuvre ahead
         {"RequestGuidanceSentencesReq",
@@ -2052,6 +2452,13 @@ std::string traffic_lines() {
     }
     std::string out;
     if (!r || !r->ok) return out + "end\n";
+    // placed once on the route as guidance began: they stay where they are when a detour
+    // takes the car round them (the detour keeps the route's handle)
+    static std::mutex placed_m;
+    static std::map<int32_t, std::string> placed;
+    std::lock_guard<std::mutex> placed_lock(placed_m);
+    auto known = placed.find(r->handle);
+    if (known != placed.end()) return known->second + "end\n";
     // the events of the route: ALERT-C event codes with the map icons' categories
     // (map/mappoiicons.prop TrafficInfo): stationary traffic, queuing traffic, accident, roadworks
     static const int kEvents[][2] = {{101, 2}, {108, 7}, {201, 6}, {701, 4}};
@@ -2073,6 +2480,7 @@ std::string traffic_lines() {
         out += line;
     }
     (void)along;
+    placed[r->handle] = out;
     return out + "end\n";
 }
 
