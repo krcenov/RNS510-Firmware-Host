@@ -37,7 +37,8 @@ final class ClusterView {
 
     static final class Font5 { byte id; int height, base; short[] offs; String name; }
     static final Map<Integer, Font5> FONTS = new HashMap<>();
-    static final int OFE = 5;
+    /** The symbol font's id: 5 on highline displays, 4 on premium ones. */
+    static volatile int ofe = 5;
 
     static synchronized void loadFonts() {
         if (!FONTS.isEmpty()) return;
@@ -58,7 +59,10 @@ final class ClusterView {
                 int n = in.readInt();
                 font.offs = new short[Math.max(0, n)];
                 for (int i = 0; i < n; i++) font.offs[i] = in.readShort();
-                if (font.offs.length >= 257 && font.height > 0) FONTS.putIfAbsent(font.id & 0xFF, font);
+                // the symbol font and the premium special characters have no height (their glyphs differ)
+                if (font.height <= 0) font.height = font.name.contains("OFE") ? 13 : 24;
+                if (font.offs.length >= 257) FONTS.putIfAbsent(font.id & 0xFF, font);
+                if (font.name.contains("OFE")) ofe = font.id & 0xFF;
             } catch (Exception e) {
                 Agent.note("host: cluster", "font " + f.getName() + ": " + e);
             }
@@ -111,7 +115,9 @@ final class ClusterView {
     static synchronized List<Symbol> symbols() {
         if (symbols != null) return symbols;
         symbols = new ArrayList<>();
-        File f = new File("resources/VWModelTarget/Guidance/ICDGuidanceSymbols_VWICD_2D.idx");
+        // the premium display's symbols are the 2.5D ones (bigger pieces), the others' 2D
+        File f = new File("resources/VWModelTarget/Guidance/ICDGuidanceSymbols_VWICD_"
+                          + ("premium".equals(Cluster.kind()) ? "25D" : "2D") + ".idx");
         try (DataInputStream in = new DataInputStream(new FileInputStream(f))) {
             int n = in.readInt();
             for (int i = 0; i < n; i++) {
@@ -198,9 +204,9 @@ final class ClusterView {
                     g.fillRect(x, y, w, h);
                     p.ofe.removeIf(r -> r.x >= x && r.y >= y && r.x < x + w && r.y < y + h);
                 } else if (cmd == 0x61 && len >= 6) {
-                    int font = d[at] & 7, style = d[at + 1], x = le(d, at + 2), y = le(d, at + 4);
+                    int font = d[at] & 7, style = d[at + 1], x = le(d, at + 2), y = le(d, at + 4);   // + 8, 16: alignment
                     byte[] text = Arrays.copyOfRange(d, at + 6, at + len);
-                    if (font == OFE) {
+                    if (font == ofe) {
                         Run r = new Run();
                         r.s = text; r.x = x; r.y = y; r.style = style;
                         p.ofe.removeIf(o -> o.x == x && o.y == y);
@@ -232,6 +238,7 @@ final class ClusterView {
      *  special-characters font (2) holds symbols: 0x03 is the compass's. */
     static void text(Graphics2D g, Font5 f, byte[] s, int x, int y, int style) {
         if (f == null) return;
+        if (f.name.startsWith("Premium_Font_3")) { premiumSpecial(g, f, s, x, y, style); return; }
         if (f.name.contains("Sonderzeichen") && !f.name.contains("ODOMI")) {
             int cx = x;
             g.setColor(colour(f));
@@ -277,6 +284,54 @@ final class ClusterView {
                 g2.dispose();
             } else {
                 g.drawString(ch, cx + (cw - gw) / 2, y + base);
+            }
+            cx += cw;
+        }
+    }
+
+    /** The premium special characters: numbers (digits one lower: 47 is '0'), units, am / pm, and
+     *  the flag (46) and clock (45) by the distance and the time to go. */
+    static final Map<Integer, String> PREMIUM_SPECIAL = new HashMap<>();
+    static {
+        for (int i = 0; i <= 9; i++) PREMIUM_SPECIAL.put(47 + i, String.valueOf(i));
+        PREMIUM_SPECIAL.put(57, "-"); PREMIUM_SPECIAL.put(58, "."); PREMIUM_SPECIAL.put(59, ":");
+        String[] small = {"km", "m", "mls", "mi", "yds", "yd", "ft"};
+        for (int i = 0; i < small.length; i++) PREMIUM_SPECIAL.put(60 + i, small[i]);
+        String[] big = {"km", "mls", "ml", "mi"};
+        for (int i = 0; i < big.length; i++) PREMIUM_SPECIAL.put(74 + i, big[i]);
+        PREMIUM_SPECIAL.put(0xBF, "m"); PREMIUM_SPECIAL.put(0xBD, "am"); PREMIUM_SPECIAL.put(0xBE, "pm");
+        PREMIUM_SPECIAL.put(32, " ");
+    }
+
+    static void premiumSpecial(Graphics2D g, Font5 f, byte[] s, int x, int y, int style) {
+        int cx = x, h = f.height;
+        Color ink = new Color(0xFF, 0xC8, 0x30);
+        for (byte b : s) {
+            int c = b & 0xFF, cw = width(f, c);
+            String t = PREMIUM_SPECIAL.get(c);
+            g.setColor(ink);
+            if (c == 46) {                                            // the destination flag
+                g.fillRect(cx + 3, y + 3, 2, h - 6);
+                g.fillRect(cx + 5, y + 3, Math.max(4, cw - 9), (h - 6) / 2);
+            } else if (c == 45) {                                     // the clock
+                int d = Math.min(cw, h) - 6;
+                int ox = cx + (cw - d) / 2, oy = y + (h - d) / 2;
+                g.setStroke(new BasicStroke(2));
+                g.drawOval(ox, oy, d, d);
+                g.drawLine(ox + d / 2, oy + d / 2, ox + d / 2, oy + 3);
+                g.drawLine(ox + d / 2, oy + d / 2, ox + d - 3, oy + d / 2);
+                g.setStroke(new BasicStroke(1));
+            } else if (t != null && cw > 0) {
+                boolean unit = t.length() > 1 || c >= 60;
+                Font font = new Font(Font.SANS_SERIF, Font.PLAIN, unit ? Math.max(8, h / 2) : Math.round(h * 0.85f));
+                g.setFont(font);
+                FontMetrics m = g.getFontMetrics();
+                int gw = m.stringWidth(t);
+                Graphics2D g2 = (Graphics2D) g.create();
+                g2.translate(cx, 0);
+                if (gw > cw) g2.scale((double) cw / gw, 1);
+                g2.drawString(t, gw > cw ? 0 : (cw - gw) / 2, y + h - (unit ? h / 4 : h / 6));
+                g2.dispose();
             }
             cx += cw;
         }
@@ -342,7 +397,7 @@ final class ClusterView {
     /** Pieces of the symbol font outside a known symbol: the destination flag (0x10) and the clock
      *  (0x0f) by the distance and the time; others (the distance bar, side roads) as their cells. */
     static void pieces(Graphics2D g, Run r) {
-        Font5 f = FONTS.get(OFE);
+        Font5 f = FONTS.get(ofe);
         if (f == null) return;
         int x = r.x, h = f.height;
         g.setColor(fg());
@@ -393,7 +448,7 @@ final class ClusterView {
         return out;
     }
 
-    /** The picture's drawn pixels in the cluster's colour, cropped to them. */
+    /** The picture cropped to its drawn pixels: as it is on a colour display, else in the cluster's colour. */
     static BufferedImage ink(BufferedImage img) {
         int x0 = img.getWidth(), y0 = img.getHeight(), x1 = -1, y1 = -1;
         for (int y = 0; y < img.getHeight(); y++)
@@ -401,6 +456,8 @@ final class ClusterView {
                 if ((img.getRGB(x, y) >>> 24) > 170) { x0 = Math.min(x0, x); y0 = Math.min(y0, y); x1 = Math.max(x1, x); y1 = Math.max(y1, y); }
         if (x1 < 0) return null;
         BufferedImage out = new BufferedImage(x1 - x0 + 1, y1 - y0 + 1, BufferedImage.TYPE_INT_ARGB);
+        if ("premium".equals(Cluster.kind()))         // a colour display: the picture as it is
+            return img.getSubimage(x0, y0, x1 - x0 + 1, y1 - y0 + 1);
         int c = fg().getRGB() & 0xFFFFFF;
         // a monochrome cluster shows the shape: the picture's solid pixels (its arrow and outline,
         // not the soft shadow) in the cluster's colour
