@@ -25,6 +25,7 @@ public class Host implements Function<Object[], Object> {
         // up: after the start sequence (the firmware's "Aggregator" thread has ended).
         Thread t = new Thread(() -> {
             waitForStartup();
+            startupOver = true;
             Agent.note("host: start sequence over", "sending suspend, run-up and power modes");
             PWR.add(0);                               // from suspend ...
             sleep(3000);
@@ -53,6 +54,9 @@ public class Host implements Function<Object[], Object> {
         t.setDaemon(true);
         t.start();
     }
+
+    /** The firmware's start sequence is over (its "Aggregator" thread has ended). */
+    static volatile boolean startupOver;
 
     /** The firmware's class loader (the caller of the first native the host serves). */
     static volatile ClassLoader firmware;

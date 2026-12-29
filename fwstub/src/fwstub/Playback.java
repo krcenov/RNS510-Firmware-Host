@@ -254,9 +254,11 @@ final class Playback {
             case "vdo.mm.p2.video.VideoInRendererToUGL.selectVideoSource(B)I": return videoIn("source", a);
             case "vdo.mm.p2.video.VideoInRendererToUGL.isSignalPresent(Z)Z": return true;
             // the display's layers (vdo.awt.layer.Layer): 0 the graphics, 1 video, 2 the map; a
-            // layer's native id is its key + 1; the video layer's visibility -> mediaserver
+            // layer's native id is its key + 1; the video layer's visibility -> mediaserver. The
+            // layers are there once the start sequence is over (firmware 900's media player,
+            // setting up its video sources during it, waits forever when it finds one).
             case "vdo.awt.layer.Layer.getMaxNumberLayers()I": return 3;
-            case "vdo.awt.layer.Layer.getNativeLayerId(I)I": return (Integer) a[2] + 1;
+            case "vdo.awt.layer.Layer.getNativeLayerId(I)I": return Host.startupOver ? (Integer) a[2] + 1 : 0;
             case "vdo.awt.layer.Layer.setVisible(IZ)V":
                 if ((Integer) a[2] == 2) send("video layer " + ((Boolean) a[3] ? 1 : 0));
                 return null;
