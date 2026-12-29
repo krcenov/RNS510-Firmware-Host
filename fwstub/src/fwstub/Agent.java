@@ -148,6 +148,14 @@ public class Agent implements ClassFileTransformer {
                     final boolean noPresets = name.equals("vdo/app/mmp/cus/LumCore") && mname.equals("restorePresets")
                                               && desc.equals("(Ljava/lang/String;)V") && version < 50;
                     if (noPresets) changed[0] = true;
+                    // For the same reason the user's settings (LumExtension.loadUserSettings) stopped
+                    // at the preset handler, before the sources' handlers got their registry nodes:
+                    // the TV's restore then failed on its missing node, and its player never started.
+                    // No preset handler: its call is skipped.
+                    final boolean noPresetUser = name.equals("vdo/app/mmp/ext/rns/lum/impl/LumExtension") && mname.equals("loadUserSettings")
+                                                 && version < 50;
+                    final jdk.internal.org.objectweb.asm.Label[] presetSkip = {null};   // pending skip target
+                    final boolean[] presetDone = {false};
                     // The phonebook's store (CPBRegisterStorage) keeps the registry node it got first;
                     // the registry's run-up reloads the registry and closes that tree, and every later
                     // write of the phonebook's state failed ("The properties tree has been closed").
@@ -272,6 +280,20 @@ public class Agent implements ClassFileTransformer {
                                 if (n.equals("separator")) { changed[0] = true; super.visitLdcInsn("/"); return; }
                                 if (n.equals("separatorChar")) { changed[0] = true; super.visitIntInsn(Opcodes.BIPUSH, '/'); return; }
                             }
+                            if (noPresetUser && op == Opcodes.GETFIELD && n.equals("m_presetHandler") && !presetDone[0]) {
+                                // m_presetHandler: null -> past its loadUserSettings call (visitMethodInsn)
+                                changed[0] = true;
+                                jdk.internal.org.objectweb.asm.Label go = new jdk.internal.org.objectweb.asm.Label();
+                                presetSkip[0] = new jdk.internal.org.objectweb.asm.Label();
+                                presetDone[0] = true;
+                                super.visitFieldInsn(op, owner, n, d);
+                                super.visitInsn(Opcodes.DUP);
+                                super.visitJumpInsn(Opcodes.IFNONNULL, go);
+                                super.visitInsn(Opcodes.POP);
+                                super.visitJumpInsn(Opcodes.GOTO, presetSkip[0]);
+                                super.visitLabel(go);
+                                return;
+                            }
                             super.visitFieldInsn(op, owner, n, d);
                         }
 
@@ -290,6 +312,12 @@ public class Agent implements ClassFileTransformer {
 
                         @Override
                         public void visitMethodInsn(int op, String owner, String n, String d, boolean itf) {
+                            if (noPresetUser && presetSkip[0] != null && n.equals("loadUserSettings")) {
+                                super.visitMethodInsn(op, owner, n, d, itf);
+                                super.visitLabel(presetSkip[0]);
+                                presetSkip[0] = null;
+                                return;
+                            }
                             if (n.equals("loadLibrary") && d.equals("(Ljava/lang/String;)V") &&
                                 (owner.equals("java/lang/System") || owner.equals("java/lang/Runtime"))) {
                                 changed[0] = true;

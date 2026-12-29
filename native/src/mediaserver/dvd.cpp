@@ -673,11 +673,14 @@ struct Player {
 
 // ---- the other video inputs (TV, AUX, the rear-view camera): a picture the host chose, a video
 // file or the PC's webcam (dshow://), played looping into the video layer while the firmware
-// shows that input. The DVD drive's input is the DVD player's.
+// shows that input. TV and AUX come with their sound (heard at the drive's volume while the unit's
+// crossbar connects the tuner's audio); the camera has none. The DVD drive's input is the DVD
+// player's.
 
 struct VideoInput {
     std::string mrl;
     libvlc_media_player_t* mp = nullptr;
+    bool sound = false;
 
     void stop() {
         if (mp) {
@@ -688,24 +691,30 @@ struct VideoInput {
         mrl.clear();
     }
 
-    void show(const std::string& what) {
-        if (what == mrl && mp) return;
+    void loudness(int volume) {
+        if (mp) g_vlc.audio_set_volume(mp, sound ? volume : 0);
+    }
+
+    void show(const std::string& what, bool heard, int volume) {
+        sound = heard;
+        if (what == mrl && mp) { loudness(volume); return; }
         stop();
         if (what.empty() || what == "-" || !g_vlc.load()) return;
         libvlc_media_t* m = what.find("://") != std::string::npos ? g_vlc.media_new_location(g_vlc.inst, what.c_str())
                                                                    : g_vlc.media_new_path(g_vlc.inst, what.c_str());
         if (!m) return;
         g_vlc.media_add_option(m, ":input-repeat=65535");
-        g_vlc.media_add_option(m, ":no-audio");
+        if (what.rfind("dshow://", 0) == 0) g_vlc.media_add_option(m, ":no-audio");   // the camera
         mp = g_vlc.player_new_from_media(m);
         g_vlc.media_release(m);
         if (!mp) return;
         g_vlc.set_hwnd(mp, video_window());
         g_vlc.video_set_mouse_input(mp, 0);
         g_vlc.video_set_key_input(mp, 0);
+        loudness(volume);
         g_vlc.play(mp);
         mrl = what;
-        log("video input: " + what);
+        log("video input: " + what + (sound ? " (with sound)" : ""));
     }
 } g_input;
 
@@ -1211,11 +1220,13 @@ bool command(const std::string& line) {
         if (g_cd.mp) g_vlc.audio_set_volume(g_cd.mp, g_cd_heard ? g_cd.volume : 0);
         return true;
     }
-    if (verb == "videoinput") {   // videoinput <file or MRL> | videoinput -
+    if (verb == "videoinput") {   // videoinput <sound 0|1> <file or MRL> | videoinput 0 -
+        int heard = 0;
         std::string what;
+        in >> heard;
         std::getline(in, what);
         if (!what.empty() && what[0] == ' ') what.erase(0, 1);
-        g_input.show(what);
+        g_input.show(what, heard != 0, g_cd.volume);
         return true;
     }
     if (verb == "cdmost") {
@@ -1232,6 +1243,7 @@ bool command(const std::string& line) {
         if (g_cd.mp) g_vlc.audio_set_volume(g_cd.mp, g_cd_heard ? g_cd.volume : 0);
         g_player.volume = g_cd.volume;   // the drive's players: the same volume
         if (g_player.mp && g_player.prepared) g_vlc.audio_set_volume(g_player.mp, g_dvd_heard ? g_player.volume : 0);
+        g_input.loudness(g_cd.volume);
         return true;
     }
     return false;

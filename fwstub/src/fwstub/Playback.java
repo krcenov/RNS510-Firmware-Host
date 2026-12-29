@@ -276,7 +276,7 @@ final class Playback {
                 int[] ap = (int[]) a[3];
                 if (ap != null && ap.length >= 4) send("video show " + ap[0] + " " + ap[1] + " " + ap[2] + " " + ap[3]);
                 videoInputOn = true;
-                send("videoinput " + videoInputPicture(videoSource));
+                videoInputsChanged();
                 break;
             }
             case "aspect": {   // adjustDisplayAspectRatio(norm, clip, aperture): the running video's new aperture
@@ -289,13 +289,13 @@ final class Playback {
                 break;
             case "stop":
                 videoInputOn = false;
-                send("videoinput -");
+                videoInputsChanged();
                 send("video hide");
                 break;
             case "source":
                 videoSource = ((Number) a[2]).intValue();
                 Agent.note("host: video source", videoSource + " -> " + videoInputPicture(videoSource));
-                if (videoInputOn) send("videoinput " + videoInputPicture(videoSource));
+                videoInputsChanged();
                 break;
             default: break;
         }
@@ -307,7 +307,9 @@ final class Playback {
      * second input; 2 the DVD drive; 3 the TV tuner, TV or AUX video; 5 the rear-view camera) and the
      * pictures the host gives them (the menu's choices): the camera a webcam or a video file, TV
      * and AUX a video file, played looping by mediaserver on the video layer. The DVD drive's is
-     * the DVD player's own. "-": none.
+     * the DVD player's own. "-": none. TV and AUX come with their sound, heard while the unit's
+     * crossbar connects the tuner's audio (0x2f) -- also after the unit left their screen, as a
+     * source plays on under the navigation: the picture is then hidden, the sound goes on.
      */
     static volatile int videoSource = 2;
     static volatile boolean videoInputOn;
@@ -321,9 +323,24 @@ final class Playback {
         return v.startsWith("file:") ? v.substring(5) : "-";
     }
 
-    /** A picture chosen in the menu: shown at once if its input is on the screen. */
-    static void videoInputsChanged() {
-        if (videoInputOn) send("videoinput " + videoInputPicture(videoSource));
+    static final int TV_AUDIO = 0x2f;
+
+    /**
+     * mediaserver's video input, after a change of the screen's input, the menu's pictures, the
+     * tuner's source or the crossbar: "videoinput <sound 0|1> <picture>".
+     */
+    static synchronized void videoInputsChanged() {
+        boolean tvHeard = CROSSBAR.containsValue(TV_AUDIO);
+        String picture = "-";
+        boolean sound = false;
+        if (videoInputOn) {
+            picture = videoInputPicture(videoSource);
+            sound = tvHeard && (videoSource == 3 || videoSource == 1);
+        } else if (tvHeard) {
+            picture = videoInputPicture(3);
+            sound = true;
+        }
+        send("videoinput " + (sound ? 1 : 0) + " " + picture);
     }
 
     /**
@@ -333,7 +350,8 @@ final class Playback {
      * I2S inputs; outputs (03.00.00.xx) the amplifier's and the encoder's. On the PC every player
      * plays on its own: the drive's players (which go on playing when the unit switches to
      * another source, as a drive does) are heard while their input is connected, muted otherwise;
-     * the file players are stopped by the firmware itself.
+     * the TV tuner's sound plays while its input is connected (videoInputsChanged); the file
+     * players are stopped by the firmware itself.
      */
     static final java.util.Map<Integer, Integer> CROSSBAR = new java.util.concurrent.ConcurrentHashMap<>();
 
@@ -343,6 +361,7 @@ final class Playback {
         Agent.note("host: audio crossbar", (connect ? "connect " : "disconnect ") + Integer.toHexString(input) + " -> " + Integer.toHexString(output));
         java.util.Set<Integer> on = new java.util.HashSet<>(CROSSBAR.values());
         send("inputs " + (on.contains(0x28) ? 1 : 0) + " " + (on.contains(0x29) ? 1 : 0));   // the drive's: DVD, CD
+        if (input == TV_AUDIO) videoInputsChanged();
         return 0;
     }
 

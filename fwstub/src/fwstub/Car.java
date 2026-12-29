@@ -45,7 +45,7 @@ final class Car {
     // DVBT_TV_Tuner (TV_FBLOCK_AVAILABILITY = 512): its sources (0 TV, 1 AV1 -- AUX video --, 2 AV2) go out on
     // the unit's video input 3, chosen with SwitchSource
     static final int TV_FSG_SETUP = 526, TV_FSG_OPERATION_STATE = 527, TUNED_PROGRAM = 528, TUNE_TO = 529, TUNE_UP = 530,
-                     TUNE_DOWN = 531, TV_SOURCE = 533, SWITCH_SOURCE = 534, TUNER_STATUS = 543;
+                     TUNE_DOWN = 531, TV_SOURCE = 533, SWITCH_SOURCE = 534, TUNER_STATUS = 543, TV_DISPLAY_NOTIFICATION = 552;
     static final byte OP_PROCESSING = 0x0B;
     // HEVAC (climate control)
     static final int HEVAC_FSG_SETUP = 528, HEVAC_FSG_OPERATION_STATE = 529, POPUP_INFO = 536, HEVAC_PRESENTATION_CONTROL = 537,
@@ -60,6 +60,7 @@ final class Car {
     static volatile int response = 0;            // the unit's answer to the parking screen request (aSG_Response)
     static volatile boolean tv = "yes".equals(HostMenu.SETTINGS.getProperty("tv"));     // the TV tuner (with its AV inputs)
     static volatile int tvSource = 0;            // the tuner's source on the video output
+    static volatile int tvDisplay = 0;           // TVDisplayNotification: 1 the unit shows the tuner's picture, 0 not
     static volatile int leftTemp = 220, rightTemp = 220;   // the climate's set temperatures, 1/10 degC
     static volatile int climateRequest = 0, climateResponse = 0, popupIndex = 15;
     static final Map<Integer, Integer> DEVICES = new HashMap<>();   // function block -> the device id its messages came with
@@ -98,7 +99,13 @@ final class Car {
             return true;
         }
         if (op == 0 || op == 2) {            // Set, SetGet
-            if (fblock == HEVAC && fkt == HEVAC_PRESENTATION_CONTROL && data != null && data.length > 0) {
+            if (fblock == TV && fkt == TV_DISPLAY_NOTIFICATION && data != null && data.length > 0) {
+                // the unit's request (0) or release (16) of the tuner's picture; the tuner answers
+                // with its state (bit 0: displaying) -- an echo of the request reads as "released"
+                // and the unit asks again, without end
+                tvDisplay = (data[0] & 16) == 0 ? 1 : 0;
+                status(fblock, fkt);
+            } else if (fblock == HEVAC && fkt == HEVAC_PRESENTATION_CONTROL && data != null && data.length > 0) {
                 climateResponse = data[0] & 0xFF;
                 status(fblock, fkt);
             } else if (fblock == OPS && fkt == PRESENTATION_CONTROL && data != null && data.length > 0) {
@@ -120,7 +127,8 @@ final class Car {
             case SETUP: return new int[]{VEHICLE_TYPE, EXTERNAL_SETUP_CONFIG};
             case OPS: return new int[]{FBLOCK_AVAILABILITY, FSG_SETUP, FSG_OPERATION_STATE, DISTANCE_FRONT, DISTANCE_REAR,
                                        DISTANCE_LEFT, DISTANCE_RIGHT, PRESENTATION_CONTROL, APS_MUTE, TRAILER};
-            case TV: return new int[]{FBLOCK_AVAILABILITY, TV_FSG_SETUP, TV_FSG_OPERATION_STATE, TUNER_STATUS, TV_SOURCE, TUNED_PROGRAM};
+            case TV: return new int[]{FBLOCK_AVAILABILITY, TV_FSG_SETUP, TV_FSG_OPERATION_STATE, TUNER_STATUS, TV_SOURCE, TUNED_PROGRAM,
+                                      TV_DISPLAY_NOTIFICATION};
             case HEVAC: return new int[]{FBLOCK_AVAILABILITY, HEVAC_FSG_SETUP, HEVAC_FSG_OPERATION_STATE, POP_UP_TIME, LEFT_TEMPERATURE,
                                          RIGHT_TEMPERATURE, POPUP_INFO, HEVAC_PRESENTATION_CONTROL};
             default: return new int[0];
@@ -173,6 +181,7 @@ final class Car {
                 case FBLOCK_AVAILABILITY: d = new byte[]{(byte) (tv ? 0 : 2)}; break;
                 case TV_FSG_SETUP: case TV_FSG_OPERATION_STATE: case TUNER_STATUS: d = new byte[]{0}; break;
                 case TV_SOURCE: d = new byte[]{(byte) tvSource}; break;
+                case TV_DISPLAY_NOTIFICATION: d = new byte[]{(byte) tvDisplay}; break;
                 case TUNED_PROGRAM: {   // the program: an id, its name, a second name, three flags
                     java.io.ByteArrayOutputStream o = new java.io.ByteArrayOutputStream();
                     o.write(0); o.write(0); o.write(0); o.write(1);
