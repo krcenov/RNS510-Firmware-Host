@@ -238,6 +238,11 @@ public class Agent implements ClassFileTransformer {
                                     Type t = args[k];
                                     super.visitVarInsn(t.getOpcode(Opcodes.ILOAD), slot);
                                     String d;
+                                    String desc1 = t.getDescriptor();
+                                    if (desc1.equals("[I") || desc1.equals("[S") || desc1.equals("[B")) {   // arrays of numbers: their contents
+                                        super.visitMethodInsn(Opcodes.INVOKESTATIC, "java/util/Arrays", "toString", "(" + desc1 + ")Ljava/lang/String;", false);
+                                        t = Type.getType(String.class);
+                                    }
                                     switch (t.getSort()) {
                                         case Type.BOOLEAN: d = "(Z)"; break;
                                         case Type.CHAR: d = "(C)"; break;

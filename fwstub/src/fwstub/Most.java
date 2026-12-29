@@ -45,6 +45,9 @@ final class Most {
     static final int BAP_FSG_SETUP = 526, BAP_FSG_OPERATION_STATE = 527, POWER_AMP_ON = 528, CONNECT = 529,
                      BAP_CHANGE_VOLUME = 533, CURRENT_VOLUME = 534;
     static volatile byte[] bapVolume = {20, 20, 20, 20};
+    /** The amplifier's array functions: Connect, InputGainOffset, DynamicRangeProcessing,
+     *  Balance, Fader, Bass, Midtone, Treble, Loudness, Subwoofer, SurroundMode, SurroundLevel. */
+    static final java.util.Set<Integer> BAP_ARRAYS = java.util.Set.of(CONNECT, 530, 532, 535, 536, 537, 538, 539, 540, 541, 543, 544);
     /** The amplifier's beep generator (BeepGeneration, 0x91, instance 0x10): sine tones and
      *  chimes (touch clicks, confirmations); played by mediaserver. */
     static final int BEEPER = 0x91, BEEPER_INST = 0x10;
@@ -179,9 +182,9 @@ final class Most {
     /**
      * The Dynaudio amplifier: available (FBlockAvailability 0, set up, in normal operation); it
      * powers on and connects sources when asked (PowerAmpOn and ChangeVolume are methods:
-     * StartResult answered with Processing and the Result); its volumes (four channels, in steps)
-     * are confirmed but not applied: the firmware asks 0 on every channel here (its curves for
-     * this amplifier aren't coded as a car's), so the PC's volume stays. Other settings (balance,
+     * StartResult answered with Processing and the Result); its volumes (four channels, in steps
+     * 0..255: the unit's volume x 8 with the coded curves, HostMenu.audioCoding) are the PC's:
+     * the main channel the players', the mixing channel the voice's. Other settings (balance,
      * fader, bass, ...) are confirmed as set.
      */
     static boolean bapAmp(int dev, int fkt, int op, byte[] data) {
@@ -193,24 +196,30 @@ final class Most {
         }
         if (op == 1) { bapStatus(dev, fkt); return true; }
         if (op == 2 && (fkt == POWER_AMP_ON || fkt == BAP_CHANGE_VOLUME)) {
+            byte[] result = data == null ? new byte[0] : data.clone();
             if (fkt == BAP_CHANGE_VOLUME && data != null && data.length >= 4) {
+                // [volume of channel 0..3 (steps 0..255), their ramp times, 0]; the result: 0, done
                 bapVolume = java.util.Arrays.copyOf(data, 4);
                 Agent.note("host: Dynaudio amplifier", "volume " + (data[0] & 0xFF) + " / " + (data[1] & 0xFF) + " / " + (data[2] & 0xFF) + " / " + (data[3] & 0xFF));
+                Playback.volume(stepDb(data[0] & 0xFF));     // the main channel: the PC's sound
+                Playback.navVolume(stepDb(data[1] & 0xFF));  // the mixing channel: the voice
+                result = new byte[]{0};
             }
-            byte[] result = data == null ? new byte[0] : data.clone();
-            REPLIES.execute(() -> reply(dev, BAP_AMP, BAP_AMP_INST, fkt, OP_PROCESSING, result));
-            REPLIES.execute(() -> reply(dev, BAP_AMP, BAP_AMP_INST, fkt, OP_STATUS, result));
+            byte[] answer = result;
+            REPLIES.execute(() -> reply(dev, BAP_AMP, BAP_AMP_INST, fkt, OP_PROCESSING, answer));
+            REPLIES.execute(() -> reply(dev, BAP_AMP, BAP_AMP_INST, fkt, OP_STATUS, answer));
             if (fkt == BAP_CHANGE_VOLUME) bapStatus(dev, CURRENT_VOLUME);
             return true;
         }
         if ((op == 0 || op == 2) && data != null) {
             byte[] status = data.clone();
-            if ((fkt == CONNECT || fkt == 530 || fkt == 532) && data.length >= 5) {   // Connect, InputGainOffset, DynamicRangeProcessing
+            if (BAP_ARRAYS.contains(fkt) && data.length >= 5) {
                 // an array: [record, start (word), count (word), elements]; its status has the
-                // element size (3: position word, source byte) after the count
+                // element size after the count (3: a position word and the value, record bit 6;
+                // else 1, the value)
                 status = new byte[data.length + 1];
                 System.arraycopy(data, 0, status, 0, 5);
-                status[5] = 3;
+                status[5] = (byte) ((data[0] & 64) != 0 ? 3 : 1);
                 System.arraycopy(data, 5, status, 6, data.length - 5);
             }
             byte[] s = status;
@@ -221,11 +230,25 @@ final class Most {
 
     static final int FBLOCK_AVAILABILITY = 512;
 
+    /** The unit's volume curve of the built-in amplifier (its VolumeCurves 1: volume 0..30 ->
+     *  1/100 dB), for the Dynaudio amplifier's steps (its curve 2: volume x 8): a volume sounds
+     *  the same with either amplifier. */
+    static final int[] VOLUME_DB = {-8000, -7900, -7000, -6500, -6000, -5600, -5200, -4800, -4400, -4000, -3700, -3400, -3100,
+                                    -2800, -2500, -2200, -2000, -1800, -1600, -1400, -1200, -1000, -800, -700, -600, -500,
+                                    -400, -300, -200, -100, 0};
+
+    static short stepDb(int step) {
+        double v = Math.min(30.0, step / 8.0);
+        int i = (int) Math.floor(v);
+        if (i >= 30) return 0;
+        return (short) Math.round(VOLUME_DB[i] + (VOLUME_DB[i + 1] - VOLUME_DB[i]) * (v - i));
+    }
+
     static void bapStatus(int dev, int fkt) {
         byte[] d;
         switch (fkt) {
             case FBLOCK_AVAILABILITY: case BAP_FSG_OPERATION_STATE: d = new byte[]{0}; break;
-            case BAP_FSG_SETUP: d = new byte[]{0}; break;
+            case BAP_FSG_SETUP: d = new byte[]{0, 0}; break;   // two bytes (the unit reads them, uses neither)
             case CURRENT_VOLUME: d = bapVolume.clone(); break;
             default: return;
         }

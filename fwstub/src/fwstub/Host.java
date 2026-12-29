@@ -452,8 +452,19 @@ public class Host implements Function<Object[], Object> {
                 try { v = c.getMethod("getInt", String.class, int.class).invoke(node, k, Integer.MIN_VALUE); }
                 catch (Throwable t2) {
                     try { v = c.getMethod("getBoolean", String.class, boolean.class).invoke(node, k, false); }
-                    catch (Throwable t3) { v = "?"; }
+                    catch (Throwable t3) {   // byte arrays (the audio curves, ...): their numbers
+                        try {
+                            Object b = c.getMethod("getByteArray", String.class, byte[].class).invoke(node, k, null);
+                            v = b instanceof byte[] ? java.util.Arrays.toString((byte[]) b) : "?";
+                        } catch (Throwable t4) { v = "?"; }
+                    }
                 }
+            }
+            if (v instanceof String && ((String) v).startsWith("[B@")) try {   // a byte array read as a string
+                Object b = c.getMethod("getByteArray", String.class, byte[].class).invoke(node, k, null);
+                if (b instanceof byte[]) v = java.util.Arrays.toString((byte[]) b);
+            } catch (Throwable t) {
+                // left as it is
             }
             out.append("  ").append(k).append(" = ").append(v).append("\n");
         }

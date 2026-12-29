@@ -214,15 +214,19 @@ final class HostMenu {
             // audio configuration's PackedCodingItems (VolumeCurveID, BalanceCurveID, ...,
             // CurveGainLoudness, ..., CurveSelectorEqualizer). The image has the curves
             // (/settings/audio/VolumeCurves/1 ...) but not these items, which the unit gets coded:
-            // each curve and selector its first (1), each gain none (0).
-            byte[] items = packedCodingItems();
-            if (items == null) return;
+            // each curve and selector its first (1), each gain none (0). The Dynaudio amplifier
+            // (constellation 6, amplifier 0) takes its volume and tone in steps (volume 0..255, the
+            // tone -128..127), the curves 2 (volume 0..30 -> 0..240, tone -9..9 -> -108..108); in
+            // the others' 1/100 dB its volume clamps to 0 and it stays silent.
             for (String a : new String[]{"0", "1"}) {
+                byte[] items = packedCodingItems(constellation == 6 && a.equals("0"));
+                if (items == null) return;
                 String path = "/settings/audio/" + constellation + "/" + a + "/0";
                 Object curves = nodeType.getMethod("node", String.class).invoke(root, path);
-                if (nodeType.getMethod("getByteArray", String.class, byte[].class).invoke(curves, "ByteArray", null) == null) {
+                Object had = nodeType.getMethod("getByteArray", String.class, byte[].class).invoke(curves, "ByteArray", null);
+                if (!(had instanceof byte[]) || !java.util.Arrays.equals((byte[]) had, items)) {
                     nodeType.getMethod("putByteArray", String.class, byte[].class).invoke(curves, "ByteArray", items);
-                    Agent.note("host: amplifier coding", path + " ByteArray = the first curves");
+                    Agent.note("host: amplifier coding", path + " ByteArray = " + java.util.Arrays.toString(items));
                 }
             }
         } catch (Throwable t) {
@@ -253,8 +257,13 @@ final class HostMenu {
         }
     }
 
-    /** The amplifier's curve items from the audio configuration's names, or null. */
-    static byte[] packedCodingItems() throws Exception {
+    /** Curves with a version in steps (curve 2), for an amplifier that takes steps (BAP). */
+    static final java.util.Set<String> STEP_CURVES = java.util.Set.of("VolumeCurveID", "BalanceCurveID", "DimensionCurveID",
+                                                                       "BassCurveID", "MidrangeCurveID", "TrebleCurveID");
+
+    /** The amplifier's curve items from the audio configuration's names, or null; steps: the
+     *  curves in steps where there are such. */
+    static byte[] packedCodingItems(boolean steps) throws Exception {
         Object admin = Host.service("org.osgi.service.cm.ConfigurationAdmin");
         if (admin == null) return null;
         Class<?> ca = Class.forName("org.osgi.service.cm.ConfigurationAdmin", true, Host.firmware);
@@ -267,7 +276,10 @@ final class HostMenu {
         else if (names instanceof java.util.Collection) list.addAll((java.util.Collection<?>) names);
         else if (names != null) for (String n : names.toString().split("[,\\s]+")) list.add(n);
         byte[] items = new byte[list.size()];
-        for (int i = 0; i < items.length; i++) items[i] = (byte) (String.valueOf(list.get(i)).contains("Gain") ? 0 : 1);
+        for (int i = 0; i < items.length; i++) {
+            String n = String.valueOf(list.get(i)).trim();
+            items[i] = (byte) (n.contains("Gain") ? 0 : steps && STEP_CURVES.contains(n) ? 2 : 1);
+        }
         return items;
     }
 
