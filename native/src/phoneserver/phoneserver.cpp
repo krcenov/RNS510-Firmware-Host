@@ -448,7 +448,8 @@ std::vector<Card> parse_vcards(const std::string& text) {
 
 std::atomic<bool> g_book_busy{false};
 
-void read_phonebook(BTH_ADDR a) {
+/** Reads the contacts (unless history_only) and the call lists over PBAP. */
+void read_phonebook(BTH_ADDR a, bool history_only = false) {
     if (g_book_busy.exchange(true)) return;
     Obex o;
     if (!o.open(a)) {
@@ -457,29 +458,31 @@ void read_phonebook(BTH_ADDR a) {
         g_book_busy = false;
         return;
     }
-    tell("contacts loading");
     std::string body;
-    int n = 0;
-    if (o.get("telecom/pb.vcf", &body)) {
-        std::vector<Card> cards = parse_vcards(body);
-        std::map<std::string, std::string> names;
-        for (size_t i = 0; i < cards.size(); i++) {
-            const Card& c = cards[i];
-            if (i == 0 && c.name.empty()) continue;   // the owner's card
-            if (c.numbers.empty() || c.name.empty()) continue;
-            std::string line = "contact\t" + clean(c.name);
-            for (auto& num : c.numbers) {
-                line += "\t" + num.first + "," + std::to_string(num.second);
-                names[digits(num.first)] = c.name;
+    if (!history_only) {
+        tell("contacts loading");
+        int n = 0;
+        if (o.get("telecom/pb.vcf", &body)) {
+            std::vector<Card> cards = parse_vcards(body);
+            std::map<std::string, std::string> names;
+            for (size_t i = 0; i < cards.size(); i++) {
+                const Card& c = cards[i];
+                if (i == 0 && c.name.empty()) continue;   // the owner's card
+                if (c.numbers.empty() || c.name.empty()) continue;
+                std::string line = "contact\t" + clean(c.name);
+                for (auto& num : c.numbers) {
+                    line += "\t" + num.first + "," + std::to_string(num.second);
+                    names[digits(num.first)] = c.name;
+                }
+                tell(line);
+                n++;
             }
-            tell(line);
-            n++;
+            std::lock_guard<std::mutex> lock(g_state_mutex);
+            g_names = names;
         }
-        std::lock_guard<std::mutex> lock(g_state_mutex);
-        g_names = names;
+        tell("contacts loaded");
+        logf("pbap: %d contacts\n", n);
     }
-    tell("contacts loaded");
-    logf("pbap: %d contacts\n", n);
     tell("history clear");
     const char* lists[][2] = {{"telecom/mch.vcf", "missed"}, {"telecom/ich.vcf", "received"}, {"telecom/och.vcf", "dialled"}};
     for (auto& l : lists) {
@@ -512,6 +515,7 @@ struct Hfp {
     std::string clip_number, clip_name;              // the ringing call's caller
     std::string operator_name;
     int reported[7] = {0, 0, 0, 0, 0, 0, 0};
+    int had[7] = {0, 0, 0, 0, 0, 0, 0};              // the calls at the last look (to see the last one end)
 
     bool write(const std::string& cmd) {
         logf("hfp > %s\n", cmd.c_str());
@@ -691,9 +695,13 @@ struct Hfp {
             std::string name = !nums[i].empty() && nums[i] == clip_number ? clip_name : "";
             report(i, now[i], nums[i], name);
         }
-        bool any = false;
-        for (int i = 0; i < 7; i++) any = any || now[i];
+        bool any = false, was = false;
+        for (int i = 0; i < 7; i++) { any = any || now[i]; was = was || had[i]; had[i] = now[i]; }
         if (!any) { clip_number.clear(); clip_name.clear(); }
+        if (was && !any) {   // the last call ended: the phone has logged it, read the call lists again
+            BTH_ADDR a = addr;
+            std::thread([a] { std::this_thread::sleep_for(std::chrono::seconds(2)); read_phonebook(a, true); }).detach();
+        }
     }
 
     /** The service level connection: features, indicators, events on, caller ids, the operator. */

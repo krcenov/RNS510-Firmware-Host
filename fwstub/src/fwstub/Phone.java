@@ -197,7 +197,7 @@ final class Phone {
             case USER_LIST: {
                 List<byte[]> el = new ArrayList<>();
                 if (connected) el.add(cat(str(phoneAddress), str(phoneAddress), str(phoneName)));
-                return array(req, el);
+                return array(req, el, false);
             }
             case REGISTER_STATE: return new byte[]{(byte) (connected ? registered : 0)};
             case LOCK_STATE: return new byte[]{(byte) (connected ? 0 : 3)};
@@ -217,7 +217,7 @@ final class Phone {
                 synchronized (CALLS) {
                     for (Call c : CALLS) el.add(layout == 1 ? str(c.name) : cat(str(c.name), str(c.number)));
                 }
-                return array(req, el);
+                return array(req, el, false);
             }
             case HANDSFREE: return new byte[]{(byte) (handsFree ? 1 : 0)};
             case MICRO_MUTE: return new byte[]{(byte) (microMute ? 1 : 0)};
@@ -258,7 +258,7 @@ final class Phone {
                     }
                     el.add(b.toByteArray());
                 }
-                return array(req, el);
+                return array(req, el, true);   // the phonebook engine reads its next start from the positions
             }
             case MISSED_CALLS: case RECEIVED_CALLS: case DIALED_NUMBERS: {
                 int layout = req != null && req.length > 0 ? req[0] & 0x0F : 0;
@@ -270,7 +270,7 @@ final class Phone {
                     else if (layout == 1) el.add(cat(str(e.name), new byte[]{0}));
                     else el.add(cat(str(num), t));
                 }
-                return array(req, el);
+                return array(req, el, false);
             }
             default: return null;
         }
@@ -287,17 +287,22 @@ final class Phone {
         }
     }
 
-    /** An array's status: [mode, start, count, 1, elements (each with its position if the mode asks)]. */
-    static byte[] array(byte[] req, List<byte[]> all) {
+    /**
+     * An array's status: [mode, start, count, 1, elements (each with its position if the mode asks, or if
+     * withPos)]. Mode bit 0x10 (shift): the elements after start; 0x20: backwards; 0x40: positions.
+     */
+    static byte[] array(byte[] req, List<byte[]> all, boolean withPos) {
         int mode = req != null && req.length > 0 ? req[0] & 0xFF : 0;
         int start = req != null && req.length >= 3 ? ((req[1] & 0xFF) << 8) | (req[2] & 0xFF) : 0;
         int count = req != null && req.length >= 5 ? ((req[3] & 0xFF) << 8) | (req[4] & 0xFF) : all.size();
+        if (withPos) mode |= 0x40;
         boolean pos = (mode & 0x40) != 0, backwards = (mode & 0x20) != 0;
+        int first = (mode & 0x10) == 0 ? start : backwards ? start - 1 : start + 1;
         ByteArrayOutputStream b = new ByteArrayOutputStream();
         int n = 0;
         ByteArrayOutputStream el = new ByteArrayOutputStream();
         for (int k = 0; k < count; k++) {
-            int i = backwards ? start - k : start + k;
+            int i = backwards ? first - k : first + k;
             if (i < 0 || i >= all.size()) break;
             if (pos) { el.write(i >> 8); el.write(i); }
             el.writeBytes(all.get(i));
@@ -483,6 +488,9 @@ final class Phone {
                 if (w.length > 1 && w[1].equals("loaded")) {
                     contacts = new ArrayList<>(book);
                     book.clear();
+                    // in name order, as the box gives them (the phone sends them in its own storage order)
+                    java.text.Collator order = java.text.Collator.getInstance();
+                    contacts.sort((a, b2) -> order.compare(a.name, b2.name));
                     pbState = 2;
                     Agent.note("host: phone", "phonebook: " + contacts.size() + " contacts");
                 } else {
@@ -490,6 +498,9 @@ final class Phone {
                     pbState = 1;
                 }
                 status(PBOOK, PB_STATE, null);
+                // The whole list changed (start 0, count 0xFFFF): the unit's phonebook engine waits for this
+                // after the state goes to loaded before it reads the entries (CPBEngine, DOWNL_TEL2ASG).
+                if (pbState == 2) changed(PBOOK, PHONEBOOK, 0xFFFF);
                 break;
             }
             case "history": {
