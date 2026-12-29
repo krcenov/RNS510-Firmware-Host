@@ -17,23 +17,40 @@ Research notes, the navcore protocol and the firmware's start-up chain are in th
 
 ## Status
 
-Working now:
+![The firmware on a PC: the unit's front with its screen, and the instrument cluster above it, guiding a route](https://raw.githubusercontent.com/wiki/krcenov/RNS510-Firmware-Host/images/readme-window.png)
 
-- The firmware boots to its navigation main menu, and touches and hard keys work.
-- Destination input: the HMI's own keyboard and lists for country, city/postcode,
-  street and house number, from the disc (the next-letter keys light up as on the unit).
-- Route calculation and guidance: routes over the disc's road network, the next
-  manoeuvre and the remaining distance, and a simulated drive along the route (a PC has
-  no GPS).
-- The map: the engine's own layer under the HMI's colour key, with roads, the background
-  map (water, woods, built-up areas, railways, borders), the route and the car, flat or
-  in 2.5D, at the unit's 13 zoom steps.
-- The unit's front: the screen in a photo of the bezel, whose buttons and knobs work.
+Working now (firmware 900 to 6276; all 32 bootable RNS 510 discs tried):
 
-Not yet:
+- **Navigation**: the HMI's own destination input from the map disc (address, points
+  of interest, map, last destinations), routes and three alternatives, turn-by-turn
+  guidance with spoken announcements, simulated traffic messages with detours round
+  the jams, and a simulated drive along the route (a PC has no GPS).
+- **The map**: drawn by the host under the HMI's colour key, from the disc: roads with
+  names and shields, the background map, points of interest, the route, traffic signs,
+  flat or in 2.5D, day and night, at the unit's 13 zoom steps.
+- **Media**: MP3 from the SD card and the hard disk (with their tags; the unit copies
+  to its disk itself), audio CDs, DVD video through your own VLC, the TV and AUX
+  pictures, the Dynaudio amplifier.
+- **Phone**: the car's phone box on the PC's Bluetooth: your phone's network, phonebook,
+  call lists, dialling, answering and hanging up (the call's sound stays on the phone
+  for now).
+- **The car**: speed, reverse gear with the parking sensors and the rear-view camera,
+  the climate pop-up, and the unit's coding, all from the window's menus.
+- **The instrument cluster**: the unit's navigation, audio and compass pages, as the
+  unit sends them to the car's cluster (highline, colour premium, PQ strips), shown
+  above the unit.
+- **The unit's front**: the screen in a photo of the bezel, whose buttons and knobs work.
 
-- Street names and points of interest on the map, intersections, alternative routes,
-  traffic messages.
+![Screens: the guided map, the map with the compass window, a new destination, a call, the SD card, the parking sensors](https://raw.githubusercontent.com/wiki/krcenov/RNS510-Firmware-Host/images/readme-screens.png)
+
+![The cluster: highline and colour premium](https://raw.githubusercontent.com/wiki/krcenov/RNS510-Firmware-Host/images/readme-clusters.png)
+
+Not yet: the radio (simulated stations planned, an SDR later), the call's sound
+through the PC (planned with a second USB Bluetooth dongle), voice control, clusters
+that speak BAP.
+
+Every screen captured so far is in the wiki's
+[Screenshots](https://github.com/krcenov/RNS510-Firmware-Host/wiki/Screenshots) page.
 
 ---
 
