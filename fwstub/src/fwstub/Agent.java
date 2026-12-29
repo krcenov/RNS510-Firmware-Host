@@ -43,6 +43,8 @@ public class Agent implements ClassFileTransformer {
             return null;
         }
     }
+    /** The unit's other name for UTF-8, which today's Java doesn't know. */
+    static final String UNIT_CHARSET = "utf_8";
     /** PersonalJava names of classes that today's Java has under another name. */
     static final Map<String, String> RENAMES = Map.of(
         "java/awt/peer/ActiveEvent", "java/awt/ActiveEvent");
@@ -104,6 +106,15 @@ public class Agent implements ClassFileTransformer {
                     for (String f : counters)
                         super.visitField(Opcodes.ACC_PRIVATE | Opcodes.ACC_STATIC | Opcodes.ACC_SYNTHETIC, f, "I", null, null).visitEnd();
                     super.visitEnd();
+                }
+
+                @Override
+                public jdk.internal.org.objectweb.asm.FieldVisitor visitField(int acc, String fname, String desc, String sig, Object value) {
+                    if (UNIT_CHARSET.equals(value)) {   // the constant itself too (see visitLdcInsn)
+                        changed[0] = true;
+                        value = "UTF-8";
+                    }
+                    return super.visitField(acc, fname, desc, sig, value);
                 }
 
                 @Override
@@ -190,6 +201,18 @@ public class Agent implements ClassFileTransformer {
                                 super.visitMethodInsn(Opcodes.INVOKEINTERFACE, ctl, "isOpsInRvcDisplayed", "()Z", true);
                                 super.visitFieldInsn(Opcodes.PUTFIELD, name, "m_isOpsInRvcDisplayed", "Z");
                                 super.visitLabel(skip);
+                            }
+                            if (trace && (op == Opcodes.ARETURN || op == Opcodes.IRETURN)) {
+                                // System.err.println("TRACE owner.name -> " + value) on the way out
+                                super.visitInsn(Opcodes.DUP);
+                                String d = op == Opcodes.ARETURN ? "Ljava/lang/Object;" : Type.getReturnType(desc).getSort() == Type.BOOLEAN ? "Z" : "I";
+                                super.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/String", "valueOf", "(" + d + ")Ljava/lang/String;", false);
+                                super.visitLdcInsn("TRACE " + full + " -> ");
+                                super.visitInsn(Opcodes.SWAP);
+                                super.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/lang/String", "concat", "(Ljava/lang/String;)Ljava/lang/String;", false);
+                                super.visitFieldInsn(Opcodes.GETSTATIC, "java/lang/System", "err", "Ljava/io/PrintStream;");
+                                super.visitInsn(Opcodes.SWAP);
+                                super.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/io/PrintStream", "println", "(Ljava/lang/String;)V", false);
                             }
                             super.visitInsn(op);
                         }
@@ -311,6 +334,12 @@ public class Agent implements ClassFileTransformer {
                             if ("os.name".equals(v) && !REAL_OS.contains(name)) {   // the firmware sees the unit's OS
                                 changed[0] = true;
                                 v = "fwstub.os.name";
+                            }
+                            // the unit's Java knew UTF-8 as "utf_8" too (the ID3 decoder's name for
+                            // tags in UTF-8); today's doesn't, and those tags' titles were lost
+                            if (UNIT_CHARSET.equals(v)) {
+                                changed[0] = true;
+                                v = "UTF-8";
                             }
                             super.visitLdcInsn(v);
                         }
