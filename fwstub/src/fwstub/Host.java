@@ -44,6 +44,7 @@ public class Host implements Function<Object[], Object> {
                                                       // (read when the HMI turns on; the user registry is up now)
             mediaSourceIds();                         // the media sources' data source ids (from the next start)
             unitHardware();                           // the unit's drives: SD slot, hard disk (from the next start)
+            metaBroadcastSources();                   // the radio's sources for its presets (from the next start)
             IPC.add(Host::triggerMessage);
             keyInput();                               // hard keys from the key file
             touchInput();                             // touches from the touch file
@@ -320,6 +321,45 @@ public class Host implements Function<Object[], Object> {
         }
     }
 
+    /**
+     * The meta broadcast source (vdo.app.mm.meta.broadcast: the stations of the broadcast
+     * sources together, the radio's presets) reads its sources and renderers from
+     * /app/MetaBroadcastSource (keys source..., renderer...), which on the unit come from
+     * outside the Java application, as the sources' ids do. Without them it has no sources
+     * (VirtualSourceV2.init fails), the radio no preset module, and its band choice fails
+     * (BandModule.setSelectedBand). Written once, from the next start: the radio (its
+     * stations' source, Virtual.Radio) to the loudspeakers, as /app/VirtualRadioSource names
+     * its renderer.
+     */
+    /** The identity of the radio's stations (RadioStation, StationGroupWrapper): the virtual
+     *  radio source, FM and AM together. A preset is kept under its station's source. */
+    static final String RADIO_IDENTITY = "Virtual.Radio";
+
+    static void metaBroadcastSources() {
+        try {
+            Class<?> reg = Class.forName("vdo.uis.avt.RegistryHandler", true, firmware);
+            Class<?> rn = Class.forName("vdo.bsl.svc.reg.RegistryNode", true, firmware);
+            Object node = reg.getMethod("getRegistryNode", String.class).invoke(null, "/app/MetaBroadcastSource");
+            if (node == null) { Agent.note("host: broadcast sources", "no /app/MetaBroadcastSource"); return; }
+            java.lang.reflect.Method get = rn.getMethod("getString", String.class, String.class);
+            if (RADIO_IDENTITY.equals(get.invoke(node, "source1", null)) && get.invoke(node, "source2", null) == null) {
+                Agent.note("host: broadcast sources", "known");
+                return;
+            }
+            java.lang.reflect.Method put = rn.getMethod("putString", String.class, String.class);
+            String[] keys = (String[]) rn.getMethod("keys").invoke(node);
+            for (String k : keys == null ? new String[0] : keys)   // an earlier host's FM and AM entries
+                if (k.startsWith("source")) rn.getMethod("remove", String.class).invoke(node, k);
+            put.invoke(node, "source1", RADIO_IDENTITY);
+            put.invoke(node, "renderer1", "AudioRendererSpeakers");
+            rn.getMethod("flush").invoke(node);
+            Agent.note("host: broadcast sources", "written (from the next start): " + RADIO_IDENTITY);
+        } catch (Throwable t) {
+            Throwable c = t instanceof java.lang.reflect.InvocationTargetException ? t.getCause() : t;
+            Agent.note("host: broadcast sources", "failed: " + c);
+        }
+    }
+
     /** Hard-key events go out in order on one thread (not the AWT thread). */
     static final ExecutorService KEYS = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "fwstub host: hard keys");
@@ -524,7 +564,7 @@ public class Host implements Function<Object[], Object> {
 
     /**
      * Touches: each line "x y" of the touch file (fwstub.touch, default /touch.txt on the
-     * sandbox drive) is a tap at that point of the 800x480 screen ("front x y [ms]": a
+     * sandbox drive) is a tap at that point of the 800x480 screen ("hold x y ms": held; "front x y [ms]": a
      * click on the bezel photo, in its pixels, held ms; "wheel x y n": n wheel steps
      * there, negative = up / clockwise): mouse pressed, released
      * and clicked posted to the screen window's event queue (AWT hands them to the widget
@@ -546,6 +586,11 @@ public class Host implements Function<Object[], Object> {
                             int x = Integer.parseInt(p[1]), y = Integer.parseInt(p[2]);
                             if (p[0].equals("front")) Bezel.click(x, y, p.length > 3 ? Long.parseLong(p[3]) : 120, 0);
                             else Bezel.click(x, y, 0, p.length > 3 ? Integer.parseInt(p[3]) : 1);
+                            sleep(300);
+                            continue;
+                        }
+                        if (p.length >= 4 && p[0].equals("hold")) {           // "hold x y ms": a long press
+                            tap(Integer.parseInt(p[1]), Integer.parseInt(p[2]), Long.parseLong(p[3]));
                             sleep(300);
                             continue;
                         }
@@ -589,7 +634,10 @@ public class Host implements Function<Object[], Object> {
         }
     }
 
-    static void tap(int x, int y) {
+    static void tap(int x, int y) { tap(x, y, 120); }
+
+    /** A touch at (x, y) of the screen, held ms (a long press: the radio's preset store, ...). */
+    static void tap(int x, int y, long ms) {
         java.awt.Window screen = null;
         for (java.awt.Window w : java.awt.Window.getWindows())
             if (w.isShowing() && w.getWidth() >= 800 && w.getHeight() >= 480) screen = w;
@@ -612,7 +660,7 @@ public class Host implements Function<Object[], Object> {
         @SuppressWarnings("deprecation") int b1 = java.awt.event.MouseEvent.BUTTON1, down = java.awt.event.InputEvent.BUTTON1_MASK;
         q.postEvent(new java.awt.event.MouseEvent(target, java.awt.event.MouseEvent.MOUSE_MOVED, now, 0, tx, ty, 0, false, 0));
         q.postEvent(new java.awt.event.MouseEvent(target, java.awt.event.MouseEvent.MOUSE_PRESSED, now, down, tx, ty, 1, false, b1));
-        sleep(120);
+        sleep(ms);
         now = System.currentTimeMillis();
         q.postEvent(new java.awt.event.MouseEvent(target, java.awt.event.MouseEvent.MOUSE_RELEASED, now, down, tx, ty, 1, false, b1));
         q.postEvent(new java.awt.event.MouseEvent(target, java.awt.event.MouseEvent.MOUSE_CLICKED, now, down, tx, ty, 1, false, b1));

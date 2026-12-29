@@ -172,6 +172,7 @@ final class Playback {
         volume = v;
         for (Integer id : PLAYERS.keySet()) send("volume " + id + " " + v);
         send("dvdvolume " + v);   // the drive's players (DVD, CD)
+        send("radiovolume " + v); // the simulated radio stations
     }
 
     /** The navigation channel's volume (the amplifier's mixing sink), 0..100: the voice's. */

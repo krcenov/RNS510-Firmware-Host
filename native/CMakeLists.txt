@@ -52,7 +52,7 @@ endif()
 # the unit's file players (MP3/WMA from the SD card, the disc, the hard disk) on Media Foundation;
 # its DVD player on the user's libVLC, loaded at run time; the voice output on Windows' speech
 if(WIN32)
-  add_executable(mediaserver src/mediaserver/mediaserver.cpp src/mediaserver/dvd.cpp src/mediaserver/voice.cpp src/mediaserver/beep.cpp)
+  add_executable(mediaserver src/mediaserver/mediaserver.cpp src/mediaserver/dvd.cpp src/mediaserver/voice.cpp src/mediaserver/beep.cpp src/mediaserver/radio.cpp)
   target_link_libraries(mediaserver PRIVATE ws2_32 mfplat mfplay mfuuid ole32 oleaut32 sapi winmm user32 gdi32 advapi32)
   if(MSVC)
     target_compile_options(mediaserver PRIVATE /O2 /utf-8 /W3 /EHsc)

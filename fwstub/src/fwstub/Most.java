@@ -111,6 +111,7 @@ final class Most {
         if (Car.handles(fblock, inst)) return Car.send(dev, fblock, inst, fkt, op, data);   // the car's control units
         if (Phone.handles(fblock, inst)) return Phone.send(dev, fblock, inst, fkt, op, data);   // the phone box
         if (Cluster.handles(fblock, inst)) return Cluster.send(dev, fblock, inst, fkt, op, data);   // the instrument cluster
+        if (Tuner.handles(fblock, inst)) return Tuner.send(dev, fblock, inst, fkt, op, data);       // the AM/FM tuner
         if (fblock == BAP_AMP && inst == BAP_AMP_INST) return bapAmp(dev, fkt, op, data);
         if (fblock == CD_PLAYER && inst == CD_INST) {   // the CD player: played by mediaserver
             cdDevice = dev;
@@ -301,7 +302,7 @@ final class Most {
                 boolean cd = fb[0] == CD_PLAYER && fb[1] == CD_INST
                              || fb[0] == BAP_AMP && fb[1] == BAP_AMP_INST && "dynaudio".equals(HostMenu.SETTINGS.getProperty("amp"));
                 if (!amp && !dvd && !beeper && !cd && !Car.handles(fb[0], fb[1]) && !Phone.handles(fb[0], fb[1])
-                    && !Cluster.handles(fb[0], fb[1])) continue;
+                    && !Cluster.handles(fb[0], fb[1]) && !Tuner.handles(fb[0], fb[1])) continue;
                 status.invoke(null, (byte) fb[0], (byte) fb[1], true, (short) 1);
                 up.add(Integer.toHexString(fb[0]) + "." + Integer.toHexString(fb[1]));
             }

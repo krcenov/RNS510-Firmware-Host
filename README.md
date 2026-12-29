@@ -31,6 +31,8 @@ Working now (firmware 900 to 6276; all 32 bootable RNS 510 discs tried):
 - **Media**: MP3 from the SD card and the hard disk (with their tags; the unit copies
   to its disk itself), audio CDs, DVD video through your own VLC, the TV and AUX
   pictures, the Dynaudio amplifier.
+- **Radio**: FM and AM with simulated stations that play tones: seeking, the station
+  list, presets (a real tuner, an SDR, comes later).
 - **Phone**: the car's phone box on the PC's Bluetooth: your phone's network, phonebook,
   call lists, dialling, answering and hanging up (the call's sound stays on the phone
   for now).
@@ -45,7 +47,7 @@ Working now (firmware 900 to 6276; all 32 bootable RNS 510 discs tried):
 
 ![The cluster: highline and colour premium](https://raw.githubusercontent.com/wiki/krcenov/RNS510-Firmware-Host/images/readme-clusters.png)
 
-Not yet: the radio (simulated stations planned, an SDR later), the call's sound
+Not yet: a real radio tuner (an SDR), the call's sound
 through the PC (planned with a second USB Bluetooth dongle), voice control, clusters
 that speak BAP.
 

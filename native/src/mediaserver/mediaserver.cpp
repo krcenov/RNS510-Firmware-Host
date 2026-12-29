@@ -11,6 +11,7 @@
 //                     mode <id> <mode> <speed> 0 play, 1/3 forward, 2/4 backward (FilePlayer.MODE_*)
 //                     volume <id> <0..100>
 //                     beep sine <Hz> <ms> | beep chime <curve> <ms> | beepstop   (beep.h)
+//                     radio <pattern> | radio off | radiovolume <0..100>   (radio.h)
 //                     uvo ... | uvostop | uvovolume   (voice.h)   most ... | dvd ...   (dvd.h)
 //   from the server   opened <id> <ms>        the file is set; its length
 //                     error <id> <hresult>    it can't be played
@@ -28,6 +29,7 @@
 #include <mfplay.h>
 
 #include "beep.h"
+#include "radio.h"
 #include "dvd.h"
 #include "voice.h"
 
@@ -267,6 +269,10 @@ DWORD g_player_thread = 0;
 const UINT WM_COMMANDS = WM_APP + 1, WM_CLOSE_ALL = WM_APP + 2;
 
 void command(const std::string& line) {
+    if (radio::command(line)) {   // the simulated radio stations
+        logf("<- %s\n", line.c_str());
+        return;
+    }
     if (beep::command(line)) {   // the amplifier's beeps
         logf("<- %s\n", line.c_str());
         return;

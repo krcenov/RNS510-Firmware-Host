@@ -504,6 +504,15 @@ final class HostMenu {
         media.addSeparator();
         media.add(videoChoice("TV picture", "tvsource", false));
         media.add(videoChoice("AUX picture", "auxsource", false));
+        media.addSeparator();
+        Menu tuner = new Menu("Radio tuner");
+        CheckboxMenuItem simulated = new CheckboxMenuItem("Simulated stations", true);
+        simulated.addItemListener(e -> simulated.setState(true));   // the only tuner so far
+        tuner.add(simulated);
+        CheckboxMenuItem sdr = new CheckboxMenuItem("SDR receiver (not yet implemented)", false);
+        sdr.setEnabled(false);
+        tuner.add(sdr);
+        media.add(tuner);
         bar.add(media);
         bar.add(PhoneMenu.create());
         return bar;
