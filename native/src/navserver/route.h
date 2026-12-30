@@ -99,6 +99,9 @@ public:
     bool open(Disc& disc, AddressData& addr, std::string& error);
     // A route from `from` to `to`; false if either end has no road nearby or no route is found.
     bool route(Pt from, Pt to, const Options& opts, Route& out, std::string& why);
+    // A point on a routable road for `p`: `p` itself when a road is within the snapping distance,
+    // else a road in the middle of the map's network. False on a map without roads.
+    bool on_road(Pt p, Pt& out);
 
     double speed_kmh(const Tile& t, int64_t i, bool forward) const;
     // For drawing (any thread): the tiles of a layer meeting a box (degrees), and one tile,

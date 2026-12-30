@@ -3610,6 +3610,17 @@ bool load_map(const std::string& path, std::string& error) {
     bool fea = g_fea.open(g_disc);
     logf("background map (eeuz.fea): %s, %d layers\n", fea ? "read" : "missing", static_cast<int>(g_fea.layers().size()));
     g_map.start(&g_net, fea ? &g_fea : nullptr, g_map_config, [](const std::string& m) { logf("%s\n", m.c_str()); });
+    // The car has no GPS here: it starts at the given position or the default, Sofia. A map that
+    // does not reach there (a one-country disc) would leave it off the roads, so no route could
+    // start; then the car goes to a road in the middle of the map's network instead.
+    {
+        Pt on;
+        if (g_net.on_road({g_car.lon, g_car.lat}, on) && (on.lon != g_car.lon || on.lat != g_car.lat)) {
+            logf("the car at %.5f, %.5f is off this map's roads: moved to %.5f, %.5f\n", g_car.lat, g_car.lon, on.lat, on.lon);
+            g_car.lat = on.lat;
+            g_car.lon = on.lon;
+        }
+    }
     g_map.car(g_car.lat, g_car.lon, g_car.heading);
     read_disc_info(g_disc, g_info);
     const Country* here = g_addr.country_at(g_car.lon, g_car.lat);

@@ -321,6 +321,38 @@ std::string RoadNet::road_name(int64_t record) const {
     return !n.empty() && n[0] == '[' ? std::string() : n;   // "[road id]": no name
 }
 
+bool RoadNet::on_road(Pt p, Pt& out) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const Options o;
+    if (nearest(p, o, kSnapMaxM).tile) { out = p; return true; }
+    // Not the road nearest to p: a disc's edge can hold scraps of a neighbour's roads that join
+    // nothing. The tiles hold about equal numbers of roads, so the mean of their centres lies in
+    // the thick of the network; the road nearest that is on it.
+    const Layer& L = layers_[0];
+    if (L.ids.empty()) return false;
+    Pt m{0, 0};
+    for (size_t t = 0; t < L.ids.size(); ++t) {
+        m.lon += (L.lon_min[t] + L.lon_max[t]) / 2;
+        m.lat += (L.lat_min[t] + L.lat_max[t]) / 2;
+    }
+    m.lon /= static_cast<double>(L.ids.size());
+    m.lat /= static_cast<double>(L.ids.size());
+    const double k = std::cos(m.lat * kPi / 180.0);
+    size_t best = 0;
+    double bd = 1e300;
+    Pt c{};
+    for (size_t t = 0; t < L.ids.size(); ++t) {   // the tile box nearest that point, and its point nearest it
+        Pt q{std::clamp(m.lon, L.lon_min[t], L.lon_max[t]), std::clamp(m.lat, L.lat_min[t], L.lat_max[t])};
+        double d = std::hypot((q.lon - m.lon) * k, q.lat - m.lat);
+        if (d < bd) { bd = d; best = t; c = q; }
+    }
+    double diag = dist_m({L.lon_min[best], L.lat_min[best]}, {L.lon_max[best], L.lat_max[best]});
+    Snap s = nearest(c, o, diag + kSnapMaxM);
+    if (!s.tile) return false;
+    out = s.p;
+    return true;
+}
+
 std::vector<int64_t> RoadNet::tiles_in_box(int layer, double x0, double x1, double y0, double y1) const {
     const Layer& L = layers_[layer];
     std::vector<int64_t> out;
