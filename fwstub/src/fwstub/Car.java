@@ -13,7 +13,8 @@ import java.util.Map;
  *     (VehicleInfo) -- the speed-dependent volume and the parking screens follow them;
  *   SystemSetup (0x10, 0x10): the car's type (VehicleType: the car drawn on the parking screens)
  *     and equipment (ExternalSetupConfig: bit 2 parking sensors, bit 4 a camera control unit,
- *     bit 16 TV), which the parking application reads;
+ *     bit 16 TV), which the parking application reads; on the Phaeton (RNS 810) also the K-CAN's
+ *     state, the auxiliary heating and the solar roof (the car has neither);
  *   OpticalParkingSystem (0xF0, 0x10): the parking sensors (PDC): their setup (front and rear,
  *     four sectors each), the distances per sector (255 = nothing) and the request to show the
  *     parking screen (PresentationControl: the control unit's request, the unit's answer);
@@ -38,6 +39,9 @@ final class Car {
     static final int CLAMP_STATUS = 512, CAR_SPEED = 518, VEHICLE_INFO = 544, PARKING_AID_AUDIO_ATTENUATION = 550, TRUNK_LID = 561;
     // SystemSetup
     static final int VEHICLE_TYPE = 514, EXTERNAL_SETUP_CONFIG = 515, CONTROL_ELEMENTS_CONFIG = 516;
+    // SystemSetup, the Phaeton's (RNS 810) functions: the K-CAN's state, the auxiliary heating, the solar roof
+    static final int SYSTEM_STATUS = 517, AUX_HEATING_CONFIG = 529, AUX_HEATING_ACTIVATION = 530, SOLAR_ROOF_CONFIG = 533,
+                     SOLAR_ROOF = 535;
     // OpticalParkingSystem
     static final int FBLOCK_AVAILABILITY = 512, FSG_SETUP = 528, FSG_OPERATION_STATE = 529, SOUND_FRONT = 530, SOUND_REAR = 531,
                      DISTANCE_FRONT = 532, DISTANCE_REAR = 533, PRESENTATION_CONTROL = 534, APS_MUTE = 535, DISPLAY = 536,
@@ -66,6 +70,7 @@ final class Car {
     static volatile int tvSource = 0;            // the tuner's source on the video output
     static volatile int tvDisplay = 0;           // TVDisplayNotification: 1 the unit shows the tuner's picture, 0 not
     static volatile int leftTemp = 220, rightTemp = 220;   // the climate's set temperatures, 1/10 degC
+    static volatile boolean auxHeating = false, solarRoof = false;   // their states (the car has neither)
     static volatile int climateRequest = 0, climateResponse = 0, popupIndex = 15;
     static final Map<Integer, Integer> DEVICES = new HashMap<>();   // function block -> the device id its messages came with
 
@@ -118,6 +123,14 @@ final class Car {
             } else if (fblock == OPS && fkt == DISPLAY && data != null && data.length > 0) {
                 display = data[0] & 0xFF;
                 status(fblock, fkt);
+            } else if (fblock == SETUP && (fkt == AUX_HEATING_ACTIVATION || fkt == SOLAR_ROOF) && data != null && data.length > 0) {
+                if (fkt == AUX_HEATING_ACTIVATION) auxHeating = data[0] != 0; else solarRoof = data[0] != 0;
+                // the K-CAN's state and the roof's valid state first: the auxiliary heating sets the
+                // heater at its run-up, before it has asked for them, and would take this answer
+                // and send it straight back (see status)
+                status(fblock, SYSTEM_STATUS);
+                status(fblock, SOLAR_ROOF);
+                status(fblock, fkt);
             } else if (data != null) {
                 reply(fblock, fkt, data.clone());
             }
@@ -128,7 +141,8 @@ final class Car {
     static int[] functions(int fblock) {
         switch (fblock) {
             case VEHICLE: return new int[]{CLAMP_STATUS, CAR_SPEED, VEHICLE_INFO, PARKING_AID_AUDIO_ATTENUATION, TRUNK_LID};
-            case SETUP: return new int[]{VEHICLE_TYPE, EXTERNAL_SETUP_CONFIG, CONTROL_ELEMENTS_CONFIG};
+            case SETUP: return new int[]{VEHICLE_TYPE, EXTERNAL_SETUP_CONFIG, CONTROL_ELEMENTS_CONFIG, SYSTEM_STATUS, AUX_HEATING_CONFIG,
+                                         AUX_HEATING_ACTIVATION, SOLAR_ROOF_CONFIG, SOLAR_ROOF};
             case OPS: return new int[]{FBLOCK_AVAILABILITY, FSG_SETUP, FSG_OPERATION_STATE, DISTANCE_FRONT, DISTANCE_REAR,
                                        DISTANCE_LEFT, DISTANCE_RIGHT, PRESENTATION_CONTROL, APS_MUTE, TRAILER};
             case TV: return new int[]{FBLOCK_AVAILABILITY, TV_FSG_SETUP, TV_FSG_OPERATION_STATE, TUNER_STATUS, TV_SOURCE, TUNED_PROGRAM,
@@ -163,6 +177,14 @@ final class Car {
             // the multifunction steering wheel (MFL) and the wiper stalk's buttons (SCC); the cluster
             // manager waits for this before it talks to the cluster
             if (fkt == CONTROL_ELEMENTS_CONFIG) d = new byte[]{(byte) (mfl ? 1 : 0), (byte) (scc ? 1 : 0)};
+            // The Phaeton's: the K-CAN active (0), and the solar roof's state valid. The auxiliary heating
+            // application (AuxHeating) takes the heater's status only while the K-CAN is asleep or the
+            // roof's state is invalid, and then sends it straight back as its own SetGet: with an invalid
+            // state each answer is taken and sent back, without end.
+            if (fkt == SYSTEM_STATUS) d = new byte[]{0, 1};
+            if (fkt == AUX_HEATING_CONFIG || fkt == SOLAR_ROOF_CONFIG) d = new byte[]{0};
+            if (fkt == AUX_HEATING_ACTIVATION) d = new byte[]{(byte) (auxHeating ? 1 : 0)};
+            if (fkt == SOLAR_ROOF) d = new byte[]{(byte) (solarRoof ? 1 : 0), 1};
         } else if (fblock == OPS) {
             switch (fkt) {
                 case FBLOCK_AVAILABILITY: d = new byte[]{(byte) (pdc ? 0 : 2)}; break;

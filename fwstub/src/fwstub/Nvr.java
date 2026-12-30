@@ -32,14 +32,31 @@ final class Nvr {
     private static synchronized void load() {
         if (file != null) return;
         file = new File(System.getProperty("fwstub.sandbox", "."), "nvr.properties");
-        if (!file.isFile()) return;
-        Properties p = new Properties();
-        try (FileInputStream in = new FileInputStream(file)) {
-            p.load(in);
-            for (String k : p.stringPropertyNames()) ITEMS.put(k, HexFormat.of().parseHex(p.getProperty(k)));
-        } catch (Exception e) {
-            Agent.note("host: NVR", "can't read " + file + ": " + e);
+        if (file.isFile()) {
+            Properties p = new Properties();
+            try (FileInputStream in = new FileInputStream(file)) {
+                p.load(in);
+                for (String k : p.stringPropertyNames()) ITEMS.put(k, HexFormat.of().parseHex(p.getProperty(k)));
+            } catch (Exception e) {
+                Agent.note("host: NVR", "can't read " + file + ": " + e);
+            }
         }
+        // the skin's coding, before the firmware first reads it (its pictures load at start)
+        String skin = HostMenu.SETTINGS.getProperty("skin", HostMenu.defaultSkin());
+        if (skin != null && !ITEMS.containsKey(key(SKIN, 1))) {
+            for (String[] s : HostMenu.SKINS) if (s[1].equals(skin)) skinCoding(Integer.parseInt(s[2]), Integer.parseInt(s[3]));
+        }
+    }
+
+    /** The skin's coding items (CP_Coding.xml): /RNS/app Variant (0x0B17, 4 bytes) and
+     *  /RNS/app/HMI skin (0x0061, 1 byte), read-only keys the registry takes from here. */
+    static final int SKIN = 0x0061, VARIANT = 0x0B17;
+
+    static synchronized void skinCoding(int variant, int skin) {
+        load();
+        ITEMS.put(key(VARIANT, 1), new byte[]{(byte) (variant >> 24), (byte) (variant >> 16), (byte) (variant >> 8), (byte) variant});
+        ITEMS.put(key(SKIN, 1), new byte[]{(byte) skin});
+        save();
     }
 
     private static void save() {

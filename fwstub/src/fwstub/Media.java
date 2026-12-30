@@ -33,7 +33,8 @@ final class Media {
     private Media() {}
 
     static final String SD_MOUNT = "/sda", DISC_MOUNT = "/cddos";
-    static volatile Object sdMedium;   // the MediaData announced for the card
+    static volatile Object sdMedium;   // the MediaData announced for the card (or the empty slot)
+    static volatile boolean sdCard;    // sdMedium is a card
     static volatile Object discMedium; // for the drive (a disc, or the empty drive)
 
     static Path sandboxPath(String unitPath) {
@@ -127,9 +128,14 @@ final class Media {
 
     /** The card: the folder linked at /sda and announced; an earlier card is ejected first. */
     static synchronized void insertSd(String folder) {
-        ejectSd();
+        removeSd();
         Path link = sandboxPath(SD_MOUNT);
         try {
+            if (Files.isDirectory(link, java.nio.file.LinkOption.NOFOLLOW_LINKS) && !isJunction(link)) {
+                try (java.util.stream.Stream<Path> s = Files.list(link)) {
+                    if (s.findAny().isEmpty()) Files.delete(link);   // the empty slot's folder
+                }
+            }
             if (Files.exists(link, java.nio.file.LinkOption.NOFOLLOW_LINKS) && !unlink(link)) {
                 Agent.note("host: SD card", link + " is in the way (not a link the host made)");
                 return;
@@ -141,6 +147,7 @@ final class Media {
             Object medium = medium("Internal.Drive.SD", SD_MOUNT, new File(folder).getName(), "file");
             admin("newMediaData", medium);
             sdMedium = medium;
+            sdCard = true;
             // as a card goes in: no medium, inserting, then the card and its volume
             for (short s : new short[]{MEDIA_OUT, MEDIA_INSERTING}) driveStatus("Internal.Drive.SD", SD_MOUNT, null, s);
             driveStatus("Internal.Drive.SD", SD_MOUNT, new File(folder), STATUS_OK);
@@ -150,20 +157,48 @@ final class Media {
         }
     }
 
+    /** The card out, and the slot reported empty. */
     static synchronized void ejectSd() {
+        removeSd();
+        emptySd();
+    }
+
+    /** The card's (or the empty slot's) medium withdrawn and the card's link removed. */
+    private static void removeSd() {
         Object medium = sdMedium;
+        boolean card = sdCard;
         sdMedium = null;
+        sdCard = false;
         try {
             if (medium != null) {
                 admin("mediaDataDeallocated", medium);
-                for (short s : new short[]{MEDIA_EJECTING, MEDIA_OUT}) driveStatus("Internal.Drive.SD", SD_MOUNT, null, s);
+                if (card) for (short s : new short[]{MEDIA_EJECTING, MEDIA_OUT}) driveStatus("Internal.Drive.SD", SD_MOUNT, null, s);
             }
         } catch (Throwable t) {
             Agent.note("host: SD card", "eject failed: " + t);
         }
         Path link = sandboxPath(SD_MOUNT);
-        if (Files.exists(link, java.nio.file.LinkOption.NOFOLLOW_LINKS)) unlink(link);
-        if (medium != null) Agent.note("host: SD card", "ejected");
+        if (isJunction(link)) unlink(link);
+        if (card) Agent.note("host: SD card", "ejected");
+    }
+
+    /**
+     * The empty slot, as the unit's SD drive reports it: no medium, and an empty medium announced
+     * (as the empty DVD drive). The source manager waits for every drive of its sources (the MP3
+     * source: DVD, SD, hard disk) before the media screens leave "System starting".
+     */
+    static synchronized void emptySd() {
+        if (sdMedium != null) return;
+        try {
+            Files.createDirectories(sandboxPath(SD_MOUNT));
+            Object medium = medium("Internal.Drive.SD", SD_MOUNT, "", "empty");
+            admin("newMediaData", medium);
+            sdMedium = medium;
+            driveStatus("Internal.Drive.SD", SD_MOUNT, null, MEDIA_OUT);
+            Agent.note("host: SD card", "slot empty");
+        } catch (Throwable t) {
+            Agent.note("host: SD card", "empty slot failed: " + t);
+        }
     }
 
     /**

@@ -8,6 +8,11 @@ vdo.pwr.impl.svc.ipc.IPCMessageDispatcher.getIPCMessage()Lvdo/pwr/impl/svc/ipc/I
 vdo.bsl.impl.svc.clog.NativeLoggerProxy.nativeLog(ILjava/lang/String;)V host
 vdo.bsl.impl.svc.clog.NativeLoggerProxy.nativeLog(ILjava/lang/String;Ljava/lang/String;)V host
 vdo.bsl.impl.svc.clog.NativeLoggerProxy.nativeLog(ILjava/lang/String;Ljava/lang/String;Ljava/lang/String;)V host
+# the system memory the memory monitor (RNSMemoryMonitor) watches: left at 0 it reads "very low
+# memory" and keeps forcing compactions
+vdo.tools.aggregator.runtime.plugins.SystemMemory.getSysPartInfo()V host
+com.insignia.vm.HeapInfo.getTotalSystemMemory()J host
+com.insignia.vm.HeapInfo.getFreeSystemMemory()J host
 # the unit's NVR coding store (registry values coded "NVR"): fwstub.Nvr
 vdo.sf.diag.configadaptor.EcuDataServiceImpl.setRegistryData(I[BIBB)I host
 vdo.sf.diag.configadaptor.EcuDataServiceImpl.getRegistryData(III)[B host

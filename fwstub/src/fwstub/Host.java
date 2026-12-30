@@ -713,6 +713,28 @@ public class Host implements Function<Object[], Object> {
         }
     }
 
+    /** The unit's system memory as its memory monitor reads it (HeapInfo): 128 MB, half free. */
+    static final long SYSTEM_MEMORY = 128L << 20, SYSTEM_MEMORY_FREE = 64L << 20;
+
+    /**
+     * SystemMemory.getSysPartInfo: the system partition's statistics, which the native code
+     * writes into the object's fields. The memory monitor (RNSMemoryMonitor) compares the
+     * largest free block with 2.5 MB (9 MB during a language change); at 0 it reads "very low
+     * memory" at every cycle and, where the build allows it, forces compactions.
+     */
+    static void systemMemory(Object sm) {
+        try {
+            Class<?> c = sm.getClass();
+            c.getField("numBytesFree").setLong(sm, SYSTEM_MEMORY_FREE);
+            c.getField("maxBlockSizeFree").setLong(sm, 32L << 20);
+            c.getField("numBlocksFree").setLong(sm, 64);
+            c.getField("numBytesAlloc").setLong(sm, SYSTEM_MEMORY - SYSTEM_MEMORY_FREE);
+            c.getField("numBlocksAlloc").setLong(sm, 50000);
+        } catch (ReflectiveOperationException e) {
+            Agent.note("host: system memory", "failed: " + e);
+        }
+    }
+
     /**
      * The firmware's logger hands its messages to the unit's native logger, which isn't here:
      * those with an exception (a stack trace among the texts, e.g. the thread pool's
@@ -754,6 +776,13 @@ public class Host implements Function<Object[], Object> {
             case "vdo.bsl.impl.svc.clog.NativeLoggerProxy.nativeLog(ILjava/lang/String;Ljava/lang/String;Ljava/lang/String;)V":
                 nativeLog(a);
                 return null;
+            case "vdo.tools.aggregator.runtime.plugins.SystemMemory.getSysPartInfo()V":
+                systemMemory(a[1]);
+                return null;
+            case "com.insignia.vm.HeapInfo.getTotalSystemMemory()J":
+                return SYSTEM_MEMORY;
+            case "com.insignia.vm.HeapInfo.getFreeSystemMemory()J":
+                return SYSTEM_MEMORY_FREE;
             case "vdo.svc.media.dirscan.ContainerReader.readDir(Ljava/lang/String;)[B":
                 return Media.readDir((String) a[2]);
             case "vdo.svc.media.dirscan.Directory.open(Ljava/lang/String;)I":

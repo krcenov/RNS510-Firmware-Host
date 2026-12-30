@@ -37,6 +37,7 @@
 
 #include "address.h"
 #include "disc.h"
+#include "disccheck.h"
 #include "proto.h"
 #include "rns510core.h"
 #include "route.h"
@@ -136,6 +137,7 @@ struct DiscInfo {
     std::map<std::string, std::string> part, number, system;   // DBINFO.TXT per brand
 };
 DiscInfo g_info;
+DiscCheck g_check;   // the unit's checks of the map disc (accepted: navigation may use it)
 
 std::string field_value(const std::string& line) {
     size_t q = line.find('"');
@@ -182,8 +184,13 @@ void read_disc_info() {
     }
 }
 
-// NavMediaInfo of the map database: installed on the hard disk and in use
+// NavMediaInfo of the map database: installed on the hard disk and in use; none when the
+// unit would refuse the disc (its HMI then asks for the navigation DVD)
 Value media_info_hdd() {
+    if (!g_check.accepted)
+        return O("NavMediaInfo", {{"navMediaType", E("NAV_MEDIA_TYPE_HDD")},
+                                  {"navMediaAccess", I(1)},
+                                  {"navMediaStateDB", E("NAV_MEDIA_STATE_DB_NONE")}});
     std::vector<Value> infos;
     const char* brands[][2] = {{"VW", "NAV_MEDIA_DBINFO_TYPE_VW"},
                                {"Skoda", "NAV_MEDIA_DBINFO_TYPE_SKODA"},
@@ -1565,14 +1572,22 @@ const std::map<std::string, Handler>& handlers() {
          }},
         {"GetUnitOfMeasurementReq", [](const Request&) { return O("GetUnitOfMeasurementRsp", {{"unit", I(0)}}); }},   // metric
 
-        // the map database (the media asked for: only the hard disk holds one)
+        // the map database (the media asked for: only the hard disk holds one). A disc the unit
+        // refuses: no database anywhere, the drive holding a disc that isn't a navigation DVD.
         {"GetMediaInfoReq",
          [](const Request& r) {
-             if (r.fields.str_of("navMediaType") == "NAV_MEDIA_TYPE_HDD") return O("GetMediaInfoRsp", {{"mediaInfo", media_info_hdd()}});
+             std::string type = r.fields.str_of("navMediaType");
+             if (type == "NAV_MEDIA_TYPE_HDD") return O("GetMediaInfoRsp", {{"mediaInfo", media_info_hdd()}});
+             if (!g_check.accepted && type == "NAV_MEDIA_TYPE_NONE")
+                 return O("GetMediaInfoRsp", {{"mediaInfo", O("NavMediaInfo", {{"navMediaType", E("NAV_MEDIA_TYPE_NONE")},
+                                                                                {"navMediaStateDB", E("NAV_MEDIA_STATE_DB_NONE_NAVI_DVD_INSERTED")}})}});
              return O("GetMediaInfoRsp", {{"mediaInfo", O("NavMediaInfo")}});
          }},
         // the media navigation uses: the hard disk (the traffic client reads its database version)
-        {"GetCurrentMediaTypeReq", [](const Request&) { return O("NavMediaTypeRsp", {{"navMediaType", E("NAV_MEDIA_TYPE_HDD")}}); }},
+        {"GetCurrentMediaTypeReq",
+         [](const Request&) {
+             return O("NavMediaTypeRsp", {{"navMediaType", E(g_check.accepted ? "NAV_MEDIA_TYPE_HDD" : "NAV_MEDIA_TYPE_NONE")}});
+         }},
 
         // the car's position: GPS 3D fix, on a street
         {"GetGpsPositionReq", [](const Request&) { return O("GetPositionRsp", {{"position", car_position()}}); }},
@@ -3007,12 +3022,49 @@ int edb_check(int argc, char** argv) {
     return 0;
 }
 
+// The host menu's "Check the map disc as the unit does" (host.properties disccheck=no turns
+// the checks off); on when the file or the line is missing.
+bool disc_check_wanted(const std::string& settings) {
+    if (settings.empty()) return true;
+    FILE* f = fopen(settings.c_str(), "rb");
+    if (!f) return true;
+    char line[512];
+    bool on = true;
+    while (fgets(line, sizeof line, f)) {
+        std::string l(line);
+        while (!l.empty() && (l.back() == '\n' || l.back() == '\r' || l.back() == ' ')) l.pop_back();
+        if (l.rfind("disccheck", 0) != 0) continue;
+        size_t eq = l.find_first_of("=:", 9);
+        if (eq == std::string::npos) continue;
+        std::string v = l.substr(eq + 1);
+        v.erase(0, v.find_first_not_of(" \t"));
+        on = v != "no";
+    }
+    fclose(f);
+    return on;
+}
+
+// navserver --check-disc <map disc> [<firmware's lib/Arriba folder>]: the unit's checks of the
+// disc, printed; exit code 0 when the unit would use it
+int disc_check(int argc, char** argv) {
+    std::string error;
+    if (argc < 3 || !g_disc.open(argv[2], error, nullptr)) {
+        fprintf(stderr, "check disc: %s\n", argc < 3 ? "no disc given" : error.c_str());
+        return 2;
+    }
+    DiscCheck c = check_disc(g_disc, argc > 3 ? argv[3] : "");
+    fputs(c.report().c_str(), stdout);
+    return c.accepted ? 0 : 1;
+}
+
 int main(int argc, char** argv) {
+    if (argc > 1 && std::string(argv[1]) == "--check-disc") return disc_check(argc, argv);
     if (argc > 1 && std::string(argv[1]) == "--route") return route_check(argc, argv);
     if (argc > 1 && std::string(argv[1]) == "--edb") return edb_check(argc, argv);
     if (argc > 1 && std::string(argv[1]) == "--sql") return sql_check(argc, argv);
     if (argc < 4) {
-        fprintf(stderr, "usage: navserver <log file> <protocol table> <map disc folder or ISO> [lat lon] [--map-config <file>]\n");
+        fprintf(stderr, "usage: navserver <log file> <protocol table> <map disc folder or ISO> [lat lon] [--map-config <file>] "
+                        "[--firmware-lib <folder>]\n       navserver --check-disc <map disc> [<firmware's lib/Arriba folder>]\n");
         return 2;
     }
     FILE* f = fopen(argv[1], "a");
@@ -3026,11 +3078,26 @@ int main(int argc, char** argv) {
         logf("map disc: %s\n", error.c_str());
         return 1;
     }
-    std::string map_config;
+    std::string map_config, firmware_lib, settings;
     std::vector<std::string> pos;
     for (int k = 4; k < argc; ++k) {
         if (std::string(argv[k]) == "--map-config" && k + 1 < argc) map_config = argv[++k];
+        else if (std::string(argv[k]) == "--firmware-lib" && k + 1 < argc) firmware_lib = argv[++k];
+        else if (std::string(argv[k]) == "--settings" && k + 1 < argc) settings = argv[++k];
         else pos.push_back(argv[k]);
+    }
+    if (!disc_check_wanted(settings)) {
+        g_check = DiscCheck();
+        g_check.accepted = true;
+        logf("disc check: off (Media > Check the map disc as the unit does)\n");
+    } else {
+        g_check = check_disc(g_disc, firmware_lib);
+        std::string rep = g_check.report();
+        size_t k = 0, e;
+        while ((e = rep.find('\n', k)) != std::string::npos) {
+            logf("disc check: %s\n", rep.substr(k, e - k).c_str());
+            k = e + 1;
+        }
     }
     if (pos.size() >= 2) {
         g_car.lat = std::atof(pos[0].c_str());

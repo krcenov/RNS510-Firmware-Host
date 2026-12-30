@@ -46,13 +46,30 @@ final class HostMenu {
     static final Properties SETTINGS = new Properties();
 
     /** Skins: menu label, setting value, vehicle variant, skin number (ResourceRepository's
-     *  table: VW variants with skin 0 HighLine, 1 Sport, 2 Touareg; Skoda's variants any skin). */
+     *  table: VW variants with skin 0 HighLine, 1 Sport, 2 Touareg; Skoda's variants any skin;
+     *  the Phaeton's variants 66-69 any skin, on the RNS 810). */
     static final String[][] SKINS = {
         {"VW HighLine", "highline", "1", "0"},
         {"VW Sport", "sport", "1", "1"},
         {"VW Touareg", "touareg", "1", "2"},
         {"Skoda", "skoda", "3", "0"},
+        {"VW Phaeton", "phaeton", "66", "0"},
     };
+
+    /** Whether the firmware carries a skin's pictures (resources/VWModelTarget/<name>). */
+    static boolean hasSkin(String name) {
+        return java.nio.file.Files.isDirectory(Media.sandboxPath("/tffs0/data/resources/VWModelTarget/" + name));
+    }
+
+    /**
+     * The skin used without a choice in host.properties: the firmware's own default, except
+     * where its pictures are missing. The RNS 810's images carry only the Phaeton skin; its
+     * newer firmwares fall back to it when the variant isn't coded, its older ones (0204, 1222)
+     * to HighLine, and their screens drew "not drawn!" boxes.
+     */
+    static String defaultSkin() {
+        return !hasSkin("HighLine") && hasSkin("Phaeton") ? "phaeton" : null;
+    }
 
     /** The languages the firmware carries texts for (resources/VWModelTarget/<LCID>.bin,
      *  LabelManager's code -> LCID table): menu label, code. The host's default is English (the
@@ -104,7 +121,7 @@ final class HostMenu {
 
     /** All settings into the registry (at run-up, after the firmware's registry is up). */
     static void applyAll() {
-        String skin = SETTINGS.getProperty("skin");
+        String skin = SETTINGS.getProperty("skin", defaultSkin());
         if (skin != null) applySkin(skin);
         applyDayNight();
         startDayNightFollower();
@@ -115,6 +132,7 @@ final class HostMenu {
         applyLanguage(SETTINGS.getProperty("language"));
         String sd = SETTINGS.getProperty("sd");
         if (sd != null && new java.io.File(sd).isDirectory()) Media.insertSd(sd);
+        else Media.emptySd();
         String disc = SETTINGS.getProperty("disc");
         String discPath = disc != null && disc.startsWith(Media.AUDIO_CD) ? disc.substring(Media.AUDIO_CD.length()) : disc;
         Media.insertDisc(discPath != null && new java.io.File(discPath).exists() ? disc : null);
@@ -330,8 +348,12 @@ final class HostMenu {
     static void applySkin(String value) {
         for (String[] s : SKINS) {
             if (!s[1].equals(value)) continue;
+            // the registry keys (taken at once where they exist), and the coding they come from
+            // (firmwares that create them from it at start, e.g. the RNS 810's 0204)
             Host.registry(new String[]{"registry-int", "/RNS/app", "Variant", s[2]});
             Host.registry(new String[]{"registry-int", "/RNS/app/HMI", "skin", s[3]});
+            Nvr.skinCoding(Integer.parseInt(s[2]), Integer.parseInt(s[3]));
+            Agent.note("host: skin", s[0] + " (variant " + s[2] + ", skin " + s[3] + ")");
             return;
         }
         Agent.note("host: settings", "unknown skin " + value);
@@ -357,7 +379,8 @@ final class HostMenu {
         Menu skin = new Menu("Skin");
         List<CheckboxMenuItem> skins = new ArrayList<>();
         for (String[] s : SKINS)
-            skins.add(choice(skin, skins, s[0], "skin", s[1], () -> applySkin(s[1])));
+            if (!s[1].equals("phaeton") || hasSkin("Phaeton"))
+                skins.add(choice(skin, skins, s[0], "skin", s[1], () -> applySkin(s[1])));
         coding.add(skin);
         Menu language = new Menu("Language");
         List<CheckboxMenuItem> languages = new ArrayList<>();
@@ -557,6 +580,17 @@ final class HostMenu {
         sdr.setEnabled(false);
         tuner.add(sdr);
         media.add(tuner);
+        media.addSeparator();
+        // the unit's checks of the map disc (navserver/disccheck.cpp): navserver reads this
+        // setting at its start, so it applies from the next start
+        CheckboxMenuItem discCheck = new CheckboxMenuItem("Check the map disc as the unit does", !"no".equals(SETTINGS.getProperty("disccheck")));
+        discCheck.addItemListener(e -> {
+            boolean on = e.getStateChange() == ItemEvent.SELECTED;
+            SETTINGS.setProperty("disccheck", on ? "yes" : "no");
+            save();
+            Agent.note("host: map disc checks", (on ? "on" : "off") + " (from the next start)");
+        });
+        media.add(discCheck);
         bar.add(media);
         bar.add(PhoneMenu.create());
         return bar;

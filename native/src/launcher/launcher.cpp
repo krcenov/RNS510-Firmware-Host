@@ -4,6 +4,11 @@
 //
 //   rns510host [--firmware <disc>] [--maps <disc>] [--mixer <older firmware disc>]
 //              [--sandbox <folder>] [--log <file>] [--choose] [--no-dialogs] [--java <java.exe>]
+//   rns510host --check-disc [<map disc>] [--firmware <disc>] [--no-dialogs]
+//
+// --check-disc makes the unit's checks of a map disc (navserver/disccheck.cpp) and shows
+// whether the unit would use it, without starting the firmware (with --no-dialogs: printed,
+// exit code 0 when it would).
 //
 // A disc is its image (.iso / .nrg), its extracted folder or, for firmware, the HMI image
 // itself (A_HDD.FRG). Without arguments the last discs are used (launcher.ini), or asked for
@@ -40,6 +45,7 @@
 
 #include "launcher/frg.h"
 #include "navserver/disc.h"
+#include "navserver/disccheck.h"
 #include "zlib.h"
 
 namespace {
@@ -151,6 +157,102 @@ private:
     HWND window_ = nullptr, label_ = nullptr;
 };
 Progress g_progress;
+
+// A report window: a heading, the report in a read-only text box, and OK / Copy (Copy puts the
+// text on the clipboard and leaves the window open). On top of the other windows; with `wait`
+// it returns when closed, else it runs on its own thread while the start goes on.
+class ReportWindow {
+public:
+    static void show(const std::wstring& heading, const std::wstring& body, bool wait) {
+        if (!g_dialogs) return;
+        auto* r = new ReportWindow{heading, body};
+        HANDLE t = CreateThread(nullptr, 0, &ReportWindow::run, r, 0, nullptr);
+        if (wait) WaitForSingleObject(t, INFINITE);
+        CloseHandle(t);
+    }
+
+private:
+    ReportWindow(std::wstring h, std::wstring b) : heading_(std::move(h)), body_(std::move(b)) {}
+    enum { kOk = IDOK, kCopy = 101 };   // not IDCANCEL (2): Esc closes
+    static std::wstring crlf(const std::wstring& s) {
+        std::wstring o;
+        for (wchar_t c : s) {
+            if (c == L'\n') o += L'\r';
+            o += c;
+        }
+        return o;
+    }
+    void copy() {
+        if (!OpenClipboard(window_)) return;
+        EmptyClipboard();
+        std::wstring t = crlf(heading_ + L"\n\n" + body_);
+        HGLOBAL g = GlobalAlloc(GMEM_MOVEABLE, (t.size() + 1) * sizeof(wchar_t));
+        if (g) {
+            memcpy(GlobalLock(g), t.c_str(), (t.size() + 1) * sizeof(wchar_t));
+            GlobalUnlock(g);
+            if (!SetClipboardData(CF_UNICODETEXT, g)) GlobalFree(g);
+        }
+        CloseClipboard();
+        SetWindowTextW(copy_, L"Copied");
+    }
+    static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
+        auto* r = reinterpret_cast<ReportWindow*>(GetWindowLongPtrW(h, GWLP_USERDATA));
+        if (m == WM_COMMAND && r) {
+            if (LOWORD(w) == kOk || LOWORD(w) == IDCANCEL) DestroyWindow(h);
+            else if (LOWORD(w) == kCopy) r->copy();
+            return 0;
+        }
+        if (m == WM_CLOSE) { DestroyWindow(h); return 0; }
+        if (m == WM_DESTROY) { PostQuitMessage(0); return 0; }
+        return DefWindowProcW(h, m, w, l);
+    }
+    static DWORD WINAPI run(void* self) {
+        auto* r = static_cast<ReportWindow*>(self);
+        WNDCLASSW wc{};
+        wc.lpfnWndProc = proc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+        wc.hIcon = LoadIcon(nullptr, IDI_WARNING);
+        wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
+        wc.lpszClassName = L"RNS510HostReport";
+        RegisterClassW(&wc);
+        const int w = 640, h = 420;
+        HWND win = CreateWindowExW(WS_EX_TOPMOST | WS_EX_DLGMODALFRAME, wc.lpszClassName, kTitle, WS_CAPTION | WS_SYSMENU,
+                                   (GetSystemMetrics(SM_CXSCREEN) - w) / 2, (GetSystemMetrics(SM_CYSCREEN) - h) / 2, w, h,
+                                   nullptr, nullptr, wc.hInstance, nullptr);
+        r->window_ = win;
+        SetWindowLongPtrW(win, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(r));
+        RECT rc;
+        GetClientRect(win, &rc);
+        HFONT font = static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
+        HFONT mono = CreateFontW(-13, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, FIXED_PITCH, L"Consolas");
+        HWND head = CreateWindowExW(0, L"STATIC", r->heading_.c_str(), WS_CHILD | WS_VISIBLE | SS_LEFT, 12, 10, rc.right - 24, 36, win,
+                                    nullptr, wc.hInstance, nullptr);
+        HWND edit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", crlf(r->body_).c_str(),
+                                    WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL,
+                                    12, 50, rc.right - 24, rc.bottom - 100, win, nullptr, wc.hInstance, nullptr);
+        r->copy_ = CreateWindowExW(0, L"BUTTON", L"Copy", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, rc.right - 212, rc.bottom - 40, 95, 28,
+                                   win, reinterpret_cast<HMENU>(kCopy), wc.hInstance, nullptr);
+        HWND ok = CreateWindowExW(0, L"BUTTON", L"OK", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON, rc.right - 107, rc.bottom - 40, 95, 28,
+                                  win, reinterpret_cast<HMENU>(kOk), wc.hInstance, nullptr);
+        for (HWND c : {head, r->copy_, ok}) SendMessageW(c, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+        SendMessageW(edit, WM_SETFONT, reinterpret_cast<WPARAM>(mono ? mono : font), TRUE);
+        ShowWindow(win, SW_SHOW);
+        SetForegroundWindow(win);
+        SetFocus(ok);
+        MSG msg;
+        while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+            if (IsDialogMessageW(win, &msg)) continue;
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        if (mono) DeleteObject(mono);
+        delete r;
+        return 0;
+    }
+    std::wstring heading_, body_;
+    HWND window_ = nullptr, copy_ = nullptr;
+};
 
 // Whether a process shows a window yet.
 bool has_window(DWORD pid) {
@@ -542,8 +644,8 @@ void write_pid(const std::wstring& path, DWORD pid) {
 std::string tail(const std::string& s, size_t n) { return s.size() > n ? s.substr(s.size() - n) : s; }
 
 struct Options {
-    std::wstring firmware, maps, mixer, sandbox, log, java;
-    bool choose = false;
+    std::wstring firmware, maps, mixer, sandbox, log, java, check;
+    bool choose = false, check_disc = false;
 };
 
 Options parse(int argc, wchar_t** argv) {
@@ -562,9 +664,14 @@ Options parse(int argc, wchar_t** argv) {
         else if (a == L"--java") value(o.java);
         else if (a == L"--choose") o.choose = true;
         else if (a == L"--no-dialogs") g_dialogs = false;
-        else fail("unknown argument " + utf8(a) +
-                  "\n\nrns510host [--firmware <disc>] [--maps <disc>] [--mixer <older firmware disc>] "
-                  "[--sandbox <folder>] [--log <file>] [--choose] [--no-dialogs] [--java <java.exe>]");
+        else if (a == L"--check-disc") {
+            o.check_disc = true;
+            if (i + 1 < argc && std::wstring(argv[i + 1]).rfind(L"--", 0) != 0) o.check = argv[++i];
+        } else
+            fail("unknown argument " + utf8(a) +
+                 "\n\nrns510host [--firmware <disc>] [--maps <disc>] [--mixer <older firmware disc>] "
+                 "[--sandbox <folder>] [--log <file>] [--choose] [--no-dialogs] [--java <java.exe>]"
+                 "\nrns510host --check-disc [<map disc>] [--firmware <disc>] [--no-dialogs]");
     }
     return o;
 }
@@ -659,6 +766,59 @@ std::wstring full(const std::wstring& p) {
 
 }  // namespace
 
+// After navserver's start: the map disc checks it failed (its log's "disc check: FAIL" lines),
+// all of them, in a report window while the start goes on. Nothing when the checks are off.
+void show_disc_failures(const std::string& nav_log, const std::wstring& maps) {
+    std::string failed;
+    const std::string tag = "disc check: FAIL  ";
+    for (size_t k = nav_log.find(tag); k != std::string::npos; k = nav_log.find(tag, k + 1)) {
+        size_t e = nav_log.find('\n', k);
+        std::string item = nav_log.substr(k + tag.size(), e == std::string::npos ? std::string::npos : e - k - tag.size());
+        while (!item.empty() && item.back() == '\r') item.pop_back();
+        failed += "- " + item + "\n";
+    }
+    if (failed.empty()) return;
+    say("map disc refused by the unit's checks:\n%s", failed.c_str());
+    std::string body = "Map disc: " + utf8(maps) + "\n\nFailed checks:\n" + failed +
+                       "\nThe firmware will ask for the navigation DVD, as the unit does.\n"
+                       "To use the disc anyway: Media > Check the map disc as the unit does (off), then start again.";
+    ReportWindow::show(L"This map disc fails the unit's checks. The unit would refuse it (\"Please insert navigation DVD.\").",
+                       wide(body), false);
+}
+
+// --check-disc: the unit's checks of a map disc, shown (or printed); 0 when the unit would use it.
+// The firmware's own database library is taken from its sandbox when the firmware (--firmware,
+// else the last one) has been started before.
+int check_disc_only(Options& o, const std::wstring& root) {
+    if (o.check.empty() && g_dialogs) o.check = choose_file(L"Choose the map disc to check (ISO, or files.cfg in its folder)", kMapsFilter);
+    if (o.check.empty()) {
+        if (!g_dialogs) fail("no map disc given (--check-disc <disc>)");
+        return 2;
+    }
+    o.check = full(o.check);
+    if (ends_with_ci(o.check, L"files.cfg")) o.check = parent(o.check);
+    auto settings = read_ini(root + L"\\launcher.ini");
+    if (o.firmware.empty() && settings.count("firmware") && exists(wide(settings["firmware"]))) o.firmware = wide(settings["firmware"]);
+    std::wstring lib;
+    if (!o.sandbox.empty()) {
+        lib = full(o.sandbox) + L"\\tffs0\\lib\\Arriba";
+    } else if (!o.firmware.empty()) {
+        Hmi hmi;
+        std::string error;
+        if (hmi.open(full(o.firmware), error)) lib = root + L"\\firmware\\" + wide(hmi.id()) + L"\\tffs0\\lib\\Arriba";
+    }
+    if (!lib.empty() && !exists(lib)) lib.clear();
+    nav::Disc disc;
+    std::string error;
+    if (!disc.open(utf8(o.check), error, nullptr)) fail("can't read " + utf8(o.check) + ": " + error);
+    nav::DiscCheck c = nav::check_disc(disc, utf8(lib));
+    std::string text = utf8(o.check) + "\n\n" + c.report();
+    say("%s", text.c_str());   // the log, and the console when there is one
+    ReportWindow::show(c.accepted ? L"The unit would use this map disc." : L"The unit would refuse this map disc (\"Please insert navigation DVD.\").",
+                       wide(text), true);
+    return c.accepted ? 0 : 1;
+}
+
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     int argc = 0;
     wchar_t** argv = CommandLineToArgvW(GetCommandLineW(), &argc);
@@ -667,6 +827,8 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     make_dirs(root);
     g_log = CreateFileW((root + L"\\launcher.log").c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS,
                         FILE_ATTRIBUTE_NORMAL, nullptr);
+
+    if (o.check_disc) return check_disc_only(o, root);
 
     HANDLE single = CreateMutexW(nullptr, TRUE, L"Local\\RNS510FirmwareHost");
     if (GetLastError() == ERROR_ALREADY_EXISTS) fail("RNS510 Firmware Host is already running.");
@@ -814,7 +976,8 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     DeleteFileW(nav_log.c_str());
     HANDLE nav = start(app + L"\\navserver.exe",
                        {R + L"navserver.log", R + L"navproto.txt", o.maps, L"--map-config",
-                        R + L"tffs0\\data\\map\\mapconfig_day.xml"},
+                        R + L"tffs0\\data\\map\\mapconfig_day.xml", L"--firmware-lib", R + L"tffs0\\lib\\Arriba",
+                        L"--settings", R + L"host.properties"},
                        app, sandbox + L"\\navserver.out", &nav_pid);
     write_pid(sandbox + L"\\navserver.pid", nav_pid);
     for (int i = 0;; i++) {
@@ -822,6 +985,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         if (WaitForSingleObject(nav, 100) == WAIT_OBJECT_0 || i > 600)
             fail("navserver didn't start:\n" + tail(read_text(nav_log), 1500));
     }
+    show_disc_failures(read_text(nav_log), o.maps);
 
     // the unit's file players (MP3/WMA), for the firmware's FilePlayer through the host
     DWORD media_pid = 0;

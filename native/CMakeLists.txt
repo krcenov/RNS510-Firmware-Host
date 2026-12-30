@@ -39,7 +39,8 @@ endif()
 
 # stand-in for the navigation engine (navcore) the firmware's Java HMI talks to over TCP
 add_executable(navserver src/navserver/navserver.cpp src/navserver/proto.cpp src/navserver/disc.cpp
-  src/navserver/address.cpp src/navserver/route.cpp src/navserver/mapview.cpp src/navserver/fea.cpp src/navserver/poi.cpp src/navserver/edb.cpp)
+  src/navserver/address.cpp src/navserver/route.cpp src/navserver/mapview.cpp src/navserver/fea.cpp src/navserver/poi.cpp src/navserver/edb.cpp
+  src/navserver/disccheck.cpp)
 target_include_directories(navserver PRIVATE src)
 target_link_libraries(navserver PRIVATE rns510core)
 if(MSVC)
@@ -71,6 +72,7 @@ endif()
 # the launcher (rns510host.exe): firmware disc + map disc -> sandbox, navserver, the firmware
 if(WIN32)
   add_executable(rns510host WIN32 src/launcher/launcher.cpp src/launcher/frg.cpp src/navserver/disc.cpp
+    src/navserver/disccheck.cpp
     third_party/zlib/adler32.c third_party/zlib/crc32.c third_party/zlib/inffast.c
     third_party/zlib/inflate.c third_party/zlib/inftrees.c third_party/zlib/zutil.c)
   target_include_directories(rns510host PRIVATE src third_party/zlib)
