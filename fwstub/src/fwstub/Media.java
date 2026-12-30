@@ -311,20 +311,33 @@ final class Media {
         }
     }
 
-    /** A folder standing for an audio CD (its audio files the tracks): the disc setting's prefix. */
+    /** The disc setting's old prefix for a folder inserted as an audio CD (Media > Insert audio CD,
+     *  gone: Insert disc tells them apart); dropped when read. */
     static final String AUDIO_CD = "audiocd:";
 
-    /** An audio CD in a real drive: Windows shows its tracks as Track01.cda ... */
+    /**
+     * An audio CD, as the drive tells one from a data disc: a real one in a drive (Windows shows
+     * its tracks as Track01.cda ...), or a folder standing in for one: CD tracks as plain audio
+     * files (.wav, .flac), no subfolders and no compressed music (.mp3, .wma ...: a folder of those
+     * is an MP3 disc, which the unit's media player browses as files).
+     */
     static boolean isAudioCd(String path) {
         File f = new File(path);
-        if (!f.isDirectory() || f.getParent() != null) return false;   // a drive's root only
-        String[] cda = f.list((d, n) -> n.toLowerCase().endsWith(".cda"));
-        return cda != null && cda.length > 0;
+        File[] files = f.listFiles();
+        if (!f.isDirectory() || files == null) return false;
+        boolean root = f.getParent() == null, tracks = false;
+        for (File k : files) {
+            String n = k.getName().toLowerCase();
+            if (root && n.endsWith(".cda")) return true;
+            if (k.isDirectory() && !k.isHidden()) return false;
+            if (n.matches(".*\\.(mp3|wma|m4a|aac|ogg|opus)$")) return false;
+            if (n.endsWith(".wav") || n.endsWith(".flac")) tracks = true;
+        }
+        return tracks;
     }
 
     /** A disc: a folder or drive root linked at /cddos, an ISO image (a video DVD), an audio CD
-     *  (a real one, or "audiocd:" and a folder of audio files), and announced; null: the empty
-     *  drive. */
+     *  (a real one, or a folder of CD tracks: isAudioCd), and announced; null: the empty drive. */
     static synchronized void insertDisc(String folder) {
         Object old = discMedium;
         discMedium = null;
@@ -336,8 +349,7 @@ final class Media {
                 else if (folder != null) Files.delete(link);   // the empty drive's folder
             }
             Object medium;
-            boolean audio = folder != null && (folder.startsWith(AUDIO_CD) || isAudioCd(folder));
-            if (folder != null && folder.startsWith(AUDIO_CD)) folder = folder.substring(AUDIO_CD.length());
+            boolean audio = folder != null && isAudioCd(folder);
             boolean video = folder != null && !audio && isVideoDvd(folder);
             dvd = video ? folder : null;
             if (folder == null) {
@@ -401,8 +413,8 @@ final class Media {
     /**
      * A disc into the one drive (null: the drive emptied), as the unit tells them apart: navigation
      * is asked first (navserver "insertdvd"); a map disc stays with it -- the unit's checks, then its
-     * "new navigation DVD" question -- and any other disc goes to the media player (insertDisc). An
-     * audio CD goes to the player directly. False when the drive kept what it had (a map is being
+     * "new navigation DVD" question -- and any other disc goes to the media player (insertDisc), an
+     * audio CD to its CD player. False when the drive kept what it had (a map is being
      * copied to the hard disk: the disc cannot be changed now).
      */
     static synchronized boolean changeDisc(String disc) {
@@ -415,7 +427,8 @@ final class Media {
             mapDisc = null;
             Agent.note("host: disc", "map disc ejected");
         }
-        if (disc != null && !disc.startsWith(AUDIO_CD)) {
+        if (disc != null && disc.startsWith(AUDIO_CD)) disc = disc.substring(AUDIO_CD.length());
+        if (disc != null && !isAudioCd(disc)) {
             String r = navAsk("insertdvd " + disc);
             if (r == null) {
                 Agent.note("host: disc", "navigation not running; " + disc + " goes to the media player");

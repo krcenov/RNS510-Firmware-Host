@@ -544,7 +544,8 @@ final class HostMenu {
         media.addSeparator();
         java.awt.MenuItem discInsert = new java.awt.MenuItem("Insert disc (folder or drive)...");
         discInsert.addActionListener(e -> {
-            String folder = chooseFolder("Folder or drive (e.g. D:\\, a real disc) to use as the disc", SETTINGS.getProperty("disc"));
+            String folder = chooseFolder("Folder or drive (e.g. D:\\, a real disc) to use as the disc: a map disc, a data disc "
+                                         + "(e.g. MP3s), or an audio CD (a real one, or a folder of .wav / .flac tracks)", SETTINGS.getProperty("disc"));
             if (folder == null) return;
             Agent.note("host: menu", "disc " + folder);
             APPLY.execute(() -> putDisc(folder));
@@ -561,14 +562,6 @@ final class HostMenu {
             APPLY.execute(() -> putDisc(iso));
         });
         media.add(isoInsert);
-        java.awt.MenuItem cdInsert = new java.awt.MenuItem("Insert audio CD (folder of audio files)...");
-        cdInsert.addActionListener(e -> {
-            String folder = chooseFolder("Folder of audio files to play as an audio CD (its tracks in name order)", SETTINGS.getProperty("disc"));
-            if (folder == null) return;
-            Agent.note("host: menu", "audio CD " + folder);
-            APPLY.execute(() -> putDisc(Media.AUDIO_CD + folder));
-        });
-        media.add(cdInsert);
         java.awt.MenuItem discEject = new java.awt.MenuItem("Eject disc");
         discEject.addActionListener(e -> {
             Agent.note("host: menu", "disc ejected");
