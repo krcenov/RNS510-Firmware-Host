@@ -155,8 +155,8 @@ bool RoadNet::open(Disc& disc, AddressData& addr, std::string& error) {
     for (int64_t i = 0; i < n; ++i) {
         const uint8_t* r = si.data + 94 + i * 8;
         klass[static_cast<size_t>(i)] = (r[0] >> 3) & 15;
-        r2l[static_cast<size_t>(i)] = r[1] & 1;          // driveable_lower
-        l2r[static_cast<size_t>(i)] = (r[1] >> 1) & 1;   // drivable_upper
+        l2r[static_cast<size_t>(i)] = r[1] & 1;          // driveable_lower: left node -> right node
+        r2l[static_cast<size_t>(i)] = (r[1] >> 1) & 1;   // drivable_upper: right node -> left node
         // "toll roads" (the unit's only toll option): a toll to pay on them, not vignette roads
         toll[static_cast<size_t>(i)] = (r[1] >> 3) & 1;
     }

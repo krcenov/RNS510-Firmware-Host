@@ -14,7 +14,7 @@ namespace nav {
 namespace {
 constexpr int64_t kHeader = 94;   // the SIEMENS header of every eeu.* file
 constexpr int64_t kCtrRec = 43, kCtyRec = 79, kRdRec = 67;
-constexpr int64_t kCtyNameOff = 22, kCtyNameSize = 35, kRdNameOff = 24, kRdNameSize = 43;
+constexpr int64_t kCtyNameOff = 22, kCtyNameSize = 35, kRdNameOff = 24, kRdNameSize = 35;
 constexpr double kStreetPad = 0.15;   // degrees around a city's box (the viewer's CITY_STREET_PAD_DEG)
 
 int32_t le32(const uint8_t* p) {
