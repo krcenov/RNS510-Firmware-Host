@@ -6,6 +6,7 @@
 #pragma once
 #include <cstdint>
 #include <map>
+#include <vector>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -29,6 +30,10 @@ public:
     bool open(const std::string& path, std::string& error, const char* marker = "files.cfg");
     // A file by its disc path, e.g. "db/eeu.ctr" (case-insensitive); empty if absent.
     Bytes file(const std::string& disc_path);
+    // Every file on the disc: its '/'-separated path (as on the disc) and its size. For copying
+    // the whole map to the hard disk (the unit's DVD->HDD install).
+    struct Entry { std::string path; uint64_t size; };
+    std::vector<Entry> list();
     const std::string& path() const { return path_; }
     // Where a file's bytes are on this computer: the file holding them and their offset in it
     // (the ISO image and the file's extent, or the folder's file and 0).

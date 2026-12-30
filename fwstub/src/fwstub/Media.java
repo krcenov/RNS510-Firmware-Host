@@ -395,6 +395,97 @@ final class Media {
         }
     }
 
+    /** The map disc in the drive (navigation has it), or null. */
+    static String mapDisc;
+
+    /**
+     * A disc into the one drive (null: the drive emptied), as the unit tells them apart: navigation
+     * is asked first (navserver "insertdvd"); a map disc stays with it -- the unit's checks, then its
+     * "new navigation DVD" question -- and any other disc goes to the media player (insertDisc). An
+     * audio CD goes to the player directly. False when the drive kept what it had (a map is being
+     * copied to the hard disk: the disc cannot be changed now).
+     */
+    static synchronized boolean changeDisc(String disc) {
+        if (mapDisc != null) {
+            String r = navAsk("ejectdvd");
+            if (r != null && r.startsWith("busy")) {
+                tell("The map disc is being copied to the hard disk. It can be ejected when the copy has finished.", true);
+                return false;
+            }
+            mapDisc = null;
+            Agent.note("host: disc", "map disc ejected");
+        }
+        if (disc != null && !disc.startsWith(AUDIO_CD)) {
+            String r = navAsk("insertdvd " + disc);
+            if (r == null) {
+                Agent.note("host: disc", "navigation not running; " + disc + " goes to the media player");
+            } else if (r.startsWith("busy")) {
+                tell("A map is being copied to the hard disk. Insert the disc when the copy has finished.", true);
+                return false;
+            } else if (r.startsWith("ok") || r.startsWith("refused")) {
+                insertDisc(null);   // the media player's drive: no disc of its own
+                mapDisc = disc;
+                if (r.startsWith("ok")) watchMapDisc(disc);
+                if (r.startsWith("ok")) {
+                    Agent.note("host: disc", "map disc inserted: " + disc + (r.startsWith("ok same") ? " (the same map version as on the hard disk)" : ""));
+                } else {
+                    Agent.note("host: disc", "map disc refused: " + disc);
+                    tell("This map disc fails the unit's checks. The unit would refuse it.\n\nMap disc: " + disc
+                         + "\n\nFailed checks:\n" + r.substring(r.indexOf('\n') + 1)
+                         + "\nTo use it anyway: Media > Check the map disc as the unit does (off).", true);
+                }
+                return true;
+            }
+        }
+        insertDisc(disc);
+        return true;
+    }
+
+    /** Until the map disc leaves the drive: when the firmware ejects it (Cancel on its question,
+     *  Eject after the install), the drive is empty, as on the unit, and stays so at the next start. */
+    static void watchMapDisc(String disc) {
+        Thread t = new Thread(() -> {
+            while (true) {
+                try { Thread.sleep(2000); } catch (InterruptedException e) { return; }
+                synchronized (Media.class) {
+                    if (!disc.equals(mapDisc)) return;
+                    String r = navAsk("dvd");
+                    if (r == null || !r.startsWith("out")) continue;
+                    mapDisc = null;
+                    HostMenu.SETTINGS.remove("disc");
+                    HostMenu.save();
+                    Agent.note("host: disc", "the firmware ejected the map disc");
+                    return;
+                }
+            }
+        }, "map-disc-watch");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    /** One line to navserver's host port (127.0.0.1:4730); its answer up to "end" (each line with
+     *  its newline), or null when navigation is not running. */
+    static String navAsk(String line) {
+        try (java.net.Socket s = new java.net.Socket()) {
+            s.connect(new java.net.InetSocketAddress("127.0.0.1", 4730), 2000);
+            s.setSoTimeout(60000);   // the unit's checks of a disc read a few files
+            s.getOutputStream().write((line + "\n").getBytes(StandardCharsets.UTF_8));
+            s.getOutputStream().flush();
+            java.io.BufferedReader in = new java.io.BufferedReader(new java.io.InputStreamReader(s.getInputStream(), StandardCharsets.UTF_8));
+            StringBuilder out = new StringBuilder();
+            for (String l; (l = in.readLine()) != null && !l.equals("end");) out.append(l).append('\n');
+            return out.toString();
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /** A message from the host (not the firmware), off the caller's thread. */
+    static void tell(String msg, boolean warning) {
+        java.awt.EventQueue.invokeLater(() -> javax.swing.JOptionPane.showMessageDialog(null, msg, "RNS510 Firmware Host",
+            warning ? javax.swing.JOptionPane.WARNING_MESSAGE : javax.swing.JOptionPane.INFORMATION_MESSAGE));
+    }
+
     /** A junction the host made: removed (rmdir removes the link, never the folder's files). */
     static boolean unlink(Path link) {
         if (!isJunction(link)) return false;

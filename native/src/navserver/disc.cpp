@@ -9,6 +9,9 @@
 #include <cctype>
 #include <cstring>
 
+#include <filesystem>
+#include <tuple>
+#include <system_error>
 namespace nav {
 
 class Mapping {
@@ -149,6 +152,51 @@ bool Disc::locate(const std::string& disc_path, std::string& file_path, uint64_t
     file_path = it->second->path();
     offset = 0;
     return true;
+}
+
+// Every file on the disc. ISO: walk the directory tree from the root. Folder: recurse it.
+std::vector<Disc::Entry> Disc::list() {
+    std::vector<Entry> out;
+    if (iso_) {
+        const uint8_t* img = image_->data() + base_;
+        const uint64_t img_size = image_->size() - base_;
+        const uint8_t* root = img + 16 * kSector + 156;
+        // a stack of (dir offset, dir size, path prefix)
+        std::vector<std::tuple<uint64_t, uint64_t, std::string>> stack;
+        stack.push_back({le32(root + 2) * kSector, le32(root + 10), std::string()});
+        while (!stack.empty()) {
+            auto [dir, dir_size, prefix] = stack.back();
+            stack.pop_back();
+            for (uint64_t k = 0; k < dir_size && dir + k < img_size;) {
+                const uint8_t* rec = img + dir + k;
+                uint8_t len = rec[0];
+                if (len == 0) {
+                    k = (k / kSector + 1) * kSector;
+                    continue;
+                }
+                uint8_t flags = rec[25];
+                std::string name(reinterpret_cast<const char*>(rec + 33), rec[32]);
+                k += len;
+                if (name.size() == 1 && (name[0] == 0 || name[0] == 1)) continue;   // . and ..
+                size_t semi = name.find(';');
+                if (semi != std::string::npos) name.resize(semi);
+                if (!name.empty() && name.back() == '.') name.pop_back();
+                std::string full = prefix.empty() ? name : prefix + "/" + name;
+                uint64_t ext = le32(rec + 2) * kSector, sz = le32(rec + 10);
+                if (flags & 0x02) stack.push_back({ext, sz, full});   // a directory
+                else out.push_back({full, sz});
+            }
+        }
+        return out;
+    }
+    std::error_code ec;
+    std::filesystem::path base = std::filesystem::u8path(path_);
+    for (auto& e : std::filesystem::recursive_directory_iterator(base, ec)) {
+        if (ec || !e.is_regular_file()) continue;
+        std::string rel = std::filesystem::relative(e.path(), base, ec).generic_u8string();
+        if (!rel.empty()) out.push_back({rel, static_cast<uint64_t>(e.file_size(ec))});
+    }
+    return out;
 }
 
 Bytes Disc::file(const std::string& disc_path) {

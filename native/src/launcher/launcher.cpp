@@ -977,7 +977,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     HANDLE nav = start(app + L"\\navserver.exe",
                        {R + L"navserver.log", R + L"navproto.txt", o.maps, L"--map-config",
                         R + L"tffs0\\data\\map\\mapconfig_day.xml", L"--firmware-lib", R + L"tffs0\\lib\\Arriba",
-                        L"--settings", R + L"host.properties"},
+                        L"--settings", R + L"host.properties", L"--hdd", R + L"hdd\\navdb"},
                        app, sandbox + L"\\navserver.out", &nav_pid);
     write_pid(sandbox + L"\\navserver.pid", nav_pid);
     for (int i = 0;; i++) {

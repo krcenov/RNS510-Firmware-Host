@@ -26,6 +26,7 @@
 #include <chrono>
 #include <cstdarg>
 #include <cstdio>
+#include <filesystem>
 #include <functional>
 #include <map>
 #include <memory>
@@ -48,6 +49,7 @@
 
 using namespace nav;
 
+bool disc_check_wanted(const std::string& settings);   // host.properties disccheck (below)
 namespace {
 
 struct Service {
@@ -148,9 +150,9 @@ std::string field_value(const std::string& line) {
 }
 
 // cdrom.toc ("Area:", "Supplier:", "Version:") and DBINFO.TXT (part / version
-// number and system name per brand).
-void read_disc_info() {
-    Bytes toc = g_disc.file("cdrom.toc");
+// number and system name per brand), of `disc` into `g_info`-like `info`.
+void read_disc_info(Disc& disc, DiscInfo& info) {
+    Bytes toc = disc.file("cdrom.toc");
     std::string text(reinterpret_cast<const char*>(toc.data), toc.size);
     size_t k = 0;
     while (k < text.size()) {
@@ -163,11 +165,11 @@ void read_disc_info() {
         std::string key = line.substr(0, c), v = line.substr(c + 1);
         v.erase(0, v.find_first_not_of(" \t"));
         while (!v.empty() && (v.back() == ' ' || v.back() == '\t')) v.pop_back();
-        if (key == "Area") g_info.area = v;
-        else if (key == "Supplier") g_info.supplier = v;
-        else if (key == "Version") g_info.version = v;
+        if (key == "Area") info.area = v;
+        else if (key == "Supplier") info.supplier = v;
+        else if (key == "Version") info.version = v;
     }
-    Bytes db = g_disc.file("DBINFO.TXT");
+    Bytes db = disc.file("DBINFO.TXT");
     std::string t(reinterpret_cast<const char*>(db.data), db.size);
     k = 0;
     while (k < t.size()) {
@@ -178,19 +180,65 @@ void read_disc_info() {
         size_t u = line.find('_'), sp = line.find_first_of(" \t");
         if (u == std::string::npos || sp == std::string::npos || u > sp) continue;
         std::string key = line.substr(0, u), brand = line.substr(u + 1, sp - u - 1);
-        if (key == "PartNumber") g_info.part[brand] = field_value(line);
-        else if (key == "VersionNumber") g_info.number[brand] = field_value(line);
-        else if (key == "SystemName") g_info.system[brand] = field_value(line);
+        if (key == "PartNumber") info.part[brand] = field_value(line);
+        else if (key == "VersionNumber") info.number[brand] = field_value(line);
+        else if (key == "SystemName") info.system[brand] = field_value(line);
     }
 }
 
-// NavMediaInfo of the map database: installed on the hard disk and in use; none when the
-// unit would refuse the disc (its HMI then asks for the navigation DVD)
-Value media_info_hdd() {
-    if (!g_check.accepted)
-        return O("NavMediaInfo", {{"navMediaType", E("NAV_MEDIA_TYPE_HDD")},
-                                  {"navMediaAccess", I(1)},
-                                  {"navMediaStateDB", E("NAV_MEDIA_STATE_DB_NONE")}});
+// --- the map database on the hard disk, and the DVD->HDD install -------------------------------
+//
+// The unit runs navigation from the map on its hard disk; a map DVD is only copied there. The
+// host does the same: navigation always runs from the sandbox's hdd/navdb folder. With nothing
+// there yet, the map disc the host was started with is copied in at start-up (the firmware shows
+// the download) and navigation runs from that disc meanwhile. A map disc inserted later (Media >
+// Insert disc) gets the unit's checks and its "new navigation DVD" question; the copy is written
+// beside the map in use (hdd/navdb.new, whose files are not open) and replaces it at the next
+// start. A map installed from the SD card is copied the same way, without the firmware's screens.
+struct MediaInstall {
+    std::mutex m;
+    bool copying = false;      // a copy the firmware shows is running now
+    bool sd_copying = false;   // an SD card map is being copied (no firmware screens)
+    bool hdd_ready = true;     // the HDD holds a usable map (fast path: always)
+    bool dvd_in = false;       // a map DVD is in the drive, until ejected
+    int progress = 100;        // the copy's progress, 0..100
+    std::string hdd_dir;       // where the copy is written (and booted from next time)
+    // --- post-boot insert (Media > Insert disc) ------------------------------------------------
+    bool insert_pending = false;   // a disc was inserted after boot; the copy popup is up, waiting
+                                   // for the firmware's commitCopyDatabase (StartCopyingToHdd)
+    bool dvd_in_use = false;       // the inserted disc was chosen as the database (continue with the
+                                   // new DVD): navigation runs from it until the copy or an eject
+    bool hdd_consistent = false;   // emit one NAV_MEDIA_STATE_DB_CONSISTENT (dismisses the download
+                                   // screen) before NAV_MEDIA_STATE_DB_IN_USE_BY_NAVI
+    std::string dvd_path;          // the map disc in the drive (folder or ISO)
+    std::string settings, firmware_lib;   // for the unit's checks of an inserted disc
+};
+MediaInstall g_media;
+DiscInfo g_dvd_info;   // the identity of the map disc in the drive
+
+// NAV_MEDIA_STATE_DB_* names for the HDD and the DVD, from the state above.
+std::string hdd_state() {
+    std::lock_guard<std::mutex> lock(g_media.m);
+    if (!g_check.accepted) return "NAV_MEDIA_STATE_DB_NONE";
+    if (g_media.copying && g_media.progress < 100) return "NAV_MEDIA_STATE_DB_UPDATE_IN_PROGRESS";
+    // the moment the copy finishes: CONSISTENT clears the firmware's HddUpdateRunning (hides the
+    // "Navigation data is being downloaded" overlay), then IN_USE_BY_NAVI marks the DB in use
+    if (g_media.hdd_consistent) return "NAV_MEDIA_STATE_DB_CONSISTENT";
+    return g_media.hdd_ready ? "NAV_MEDIA_STATE_DB_IN_USE_BY_NAVI" : "NAV_MEDIA_STATE_DB_NONE";
+}
+std::string dvd_state() {
+    std::lock_guard<std::mutex> lock(g_media.m);
+    if (!g_media.dvd_in) return "NAV_MEDIA_STATE_DB_NONE";
+    // the disc is in use as the database once the user continues with the new DVD, and while it is
+    // copied (the map is shown behind the "Navigation data is being downloaded" screen); otherwise
+    // it is a valid disc in the drive that may be removed
+    return (g_media.copying || g_media.dvd_in_use) ? "NAV_MEDIA_STATE_DB_IN_USE_BY_NAVI" : "NAV_MEDIA_STATE_DB_CONSISTENT";
+}
+
+// A map's version, as the HMI shows it (coverage, vendor, version, part number, per-brand): the
+// map in use (g_info) or the disc in the drive (g_dvd_info).
+Value media_version(DiscInfo& info = g_info) {
+    std::string vs = info.number["VW"];
     std::vector<Value> infos;
     const char* brands[][2] = {{"VW", "NAV_MEDIA_DBINFO_TYPE_VW"},
                                {"Skoda", "NAV_MEDIA_DBINFO_TYPE_SKODA"},
@@ -198,21 +246,54 @@ Value media_info_hdd() {
                                {"Seat", "NAV_MEDIA_DBINFO_TYPE_SEAT"}};
     for (auto& b : brands)
         infos.push_back(O("NavMediaDBInfo", {{"type", E(b[1])},
-                                             {"partNumber", S(g_info.part[b[0]])},
-                                             {"versionNumber", S(g_info.number[b[0]])},
-                                             {"systemName", S(g_info.system[b[0]])}}));
-    Value version = O("NavMediaDBVersion",
-                      {{"navMediaCoverage", O("NavMediaCoverage", {{"navMediaCoverage", S(g_info.area)}})},
-                       {"navMediaVendor", O("NavMediaVendor", {{"navMediaVendor", S(g_info.supplier)}})},
-                       {"navMediaVersion", O("NavMediaVersion", {{"navMediaVersion", S(g_info.number["VW"])}})},
-                       {"navMediaPartNumber", O("NavMediaPartNumber", {{"navMediaPartNumber", S(g_info.part["VW"])}})},
-                       {"navMediaDBInfo", A(infos)}});
-    return O("NavMediaInfo", {{"navMediaType", E("NAV_MEDIA_TYPE_HDD")},
-                              {"navMediaAccess", I(1)},
-                              {"navMediaStateDB", E("NAV_MEDIA_STATE_DB_IN_USE_BY_NAVI")},
-                              {"navMediaDBVersion", version},
-                              {"navMediaDBRootPath", S("/hdd/navdb")}});
+                                             {"partNumber", S(info.part[b[0]])},
+                                             {"versionNumber", S(info.number[b[0]])},
+                                             {"systemName", S(info.system[b[0]])}}));
+    return O("NavMediaDBVersion",
+             {{"navMediaCoverage", O("NavMediaCoverage", {{"navMediaCoverage", S(info.area)}})},
+              {"navMediaVendor", O("NavMediaVendor", {{"navMediaVendor", S(info.supplier)}})},
+              {"navMediaVersion", O("NavMediaVersion", {{"navMediaVersion", S(vs)}})},
+              {"navMediaPartNumber", O("NavMediaPartNumber", {{"navMediaPartNumber", S(info.part["VW"])}})},
+              {"navMediaDBInfo", A(infos)}});
 }
+
+// NavMediaInfo for one medium type, reflecting the install state.
+Value media_info(const std::string& type) {
+    if (type == "NAV_MEDIA_TYPE_HDD") {
+        std::string state = hdd_state();
+        Value v = O("NavMediaInfo", {{"navMediaType", E("NAV_MEDIA_TYPE_HDD")},
+                                     {"navMediaAccess", I(1)},
+                                     {"navMediaStateDB", E(state)}});
+        if (state == "NAV_MEDIA_STATE_DB_UPDATE_IN_PROGRESS") {
+            int p;
+            { std::lock_guard<std::mutex> lock(g_media.m); p = g_media.progress; }
+            v.set("navMediaUpdateProgress", O("NavMediaUpdateProgress", {{"navMediaUpdateProgress", I(p)}}));
+        } else if (state == "NAV_MEDIA_STATE_DB_IN_USE_BY_NAVI") {
+            v.set("navMediaDBVersion", media_version());
+            v.set("navMediaDBRootPath", S("/hdd/navdb"));
+        }
+        return v;
+    }
+    if (type == "NAV_MEDIA_TYPE_DVD") {
+        std::string state = dvd_state();
+        // DVD gone from the drive: a typed NONE (not an empty NavMediaInfo). An empty one makes the
+        // firmware's media handler treat it as "no database" and ask to insert a navigation DVD, even
+        // though the hard-disk map is in use.
+        if (state == "NAV_MEDIA_STATE_DB_NONE")
+            return O("NavMediaInfo", {{"navMediaType", E("NAV_MEDIA_TYPE_DVD")}, {"navMediaAccess", I(1)},
+                                     {"navMediaStateDB", E("NAV_MEDIA_STATE_DB_NONE")}});
+        Value v = O("NavMediaInfo", {{"navMediaType", E("NAV_MEDIA_TYPE_DVD")},
+                                     {"navMediaAccess", I(1)},
+                                     {"navMediaStateDB", E(state)},
+                                     {"navMediaDBVersion", media_version(g_dvd_info)}});
+        if (state == "NAV_MEDIA_STATE_DB_IN_USE_BY_NAVI") v.set("navMediaDBRootPath", S("/cddos"));
+        return v;
+    }
+    return O("NavMediaInfo");   // COR and NONE: empty
+}
+
+// the HDD media info (kept for callers): installed and in use, or empty when the disc is refused
+Value media_info_hdd() { return media_info("NAV_MEDIA_TYPE_HDD"); }
 
 // --- the speller (destination input) ----------------------------------------------------------
 
@@ -486,6 +567,15 @@ bool has_listener(int32_t handle, int32_t aspect) {
     return g_listeners.count({handle, aspect}) != 0;
 }
 
+// Any listener for an aspect, on any object: used to wait until the HMI's media handler has
+// registered before sending it the install notifications.
+bool has_listener_any(int32_t aspect) {
+    std::lock_guard<std::mutex> lock(g_listeners_mutex);
+    for (const auto& kv : g_listeners)
+        if (kv.first.second == aspect) return true;
+    return false;
+}
+
 // --- journeys, routes and guidance ---------------------------------------------------------------
 
 // aspect ids (vdo/nav/api/*/aspect/*Aspect.ID)
@@ -588,6 +678,289 @@ std::string guidance_sentence(const nav::Route& r, size_t k, double to_m, bool n
 }
 
 void notify(int32_t handle, int32_t aspect, const std::string& type, const Value& fields);
+
+// The media aspect ids (vdo/nav/api/media/aspect/*Aspect.ID): 1 eject request, 2 info changed,
+// 3 copy request, 4 select media (a new disc compared with the HDD/corridor).
+constexpr int32_t kRequestMediaEject = 1, kMediaInfoChanged = 2, kRequestCopyDatabase = 3, kSelectMedia = 4;
+
+void media_info_changed(const std::string& type) {
+    notify(-1, kMediaInfoChanged, "MediaInfoChangedNfy", O("MediaInfoChangedNfy", {{"mediaInfo", media_info(type)}}));
+}
+
+// Copy every file of a map disc into a hard-disk folder (emptied first). With `shown`, it drives the
+// firmware's progress bar at the copy's natural speed: about once a second, in steps of >=10%
+// (flooding notifications redraws and flickers the screen). The 1 MB buffer MUST be on the heap --
+// a 1 MB array on this worker thread's stack overflows it (a silent crash). navdb.id (the map's VW
+// version number, `id`) is written last: only a folder that has it holds a complete copy.
+// Returns false when a file could not be copied (then no navdb.id).
+bool copy_map_to_hdd(Disc& src, const std::filesystem::path& root, const std::string& id, bool shown) {
+    std::vector<Disc::Entry> files = src.list();
+    uint64_t total = 0;
+    for (auto& f : files) total += f.size;
+    if (total == 0) total = 1;
+
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    std::filesystem::create_directories(root, ec);
+
+    std::atomic<uint64_t> copied{0};
+    std::atomic<bool> copy_done{false}, ok{true};
+    std::thread copier([&] {
+        std::vector<char> buf(1 << 20);
+        for (auto& f : files) {
+            std::filesystem::path dst = root / std::filesystem::u8path(f.path);
+            std::error_code e;
+            std::filesystem::create_directories(dst.parent_path(), e);
+            std::string src_file;
+            uint64_t off = 0;
+            if (!src.locate(f.path, src_file, off)) { ok = false; continue; }
+            FILE* in = _wfopen(std::filesystem::u8path(src_file).wstring().c_str(), L"rb");
+            FILE* out = _wfopen(dst.wstring().c_str(), L"wb");
+            uint64_t left = f.size;
+            if (in && out) {
+                if (off) _fseeki64(in, static_cast<long long>(off), SEEK_SET);
+                while (left > 0) {
+                    size_t want = static_cast<size_t>(left < buf.size() ? left : buf.size());
+                    size_t got = fread(buf.data(), 1, want, in);
+                    if (got == 0 || fwrite(buf.data(), 1, got, out) != got) break;
+                    left -= got;
+                    copied.fetch_add(got);
+                }
+            }
+            if (!in || !out || left) ok = false;
+            if (in) fclose(in);
+            if (out) fclose(out);
+        }
+        copy_done.store(true);
+    });
+
+    int shown_p = 0;
+    while (!copy_done.load()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+        int p = static_cast<int>(copied.load() * 95 / total);
+        if (shown && p >= shown_p + 10) {
+            shown_p = p;
+            { std::lock_guard<std::mutex> lock(g_media.m); g_media.progress = shown_p; }
+            media_info_changed("NAV_MEDIA_TYPE_HDD");
+        }
+    }
+    copier.join();
+    if (!ok) {
+        logf("copy: some files of %s could not be copied to %s\n", src.path().c_str(), root.u8string().c_str());
+        return false;
+    }
+    FILE* mk = _wfopen((root / L"navdb.id").wstring().c_str(), L"wb");
+    if (!mk) return false;
+    fwrite(id.data(), 1, id.size(), mk);
+    fclose(mk);
+    return true;
+}
+
+// The start-up install: no map on the hard disk yet, so the map disc the host started with is copied
+// there while navigation runs from the disc. Runs on its own thread after start-up. (The animated
+// download screen does not show here: at boot the firmware is not yet in navigation, so its
+// HddUpdateRunning rule does not fire. A disc inserted later is the path that shows it.)
+void run_install() {
+    // wait until the firmware's media handler has registered (up to ~60 s)
+    for (int i = 0; i < 600 && !has_listener_any(kMediaInfoChanged); ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+
+    std::string hdd_dir;
+    { std::lock_guard<std::mutex> lock(g_media.m); hdd_dir = g_media.hdd_dir; }
+    logf("install: copying the map to the hard disk (%s)\n", hdd_dir.c_str());
+
+    // the DVD holds a valid database, the HDD is being written
+    media_info_changed("NAV_MEDIA_TYPE_DVD");
+    notify(-1, kRequestCopyDatabase, "RequestCopyDatabaseNfy",
+           O("RequestCopyDatabaseNfy", {{"navMediaRequestCopyDatabase",
+                                          O("NavMediaRequestCopyDatabase", {{"navMediaVersionDVD", media_version(g_dvd_info)},
+                                                                            {"navMediaVersionHDD", media_version()}})}}));
+    media_info_changed("NAV_MEDIA_TYPE_HDD");   // UPDATE_IN_PROGRESS, progress 0
+
+    bool ok = copy_map_to_hdd(g_disc, std::filesystem::u8path(hdd_dir), g_info.number["VW"], true);
+
+    { std::lock_guard<std::mutex> lock(g_media.m); g_media.progress = 100; g_media.hdd_ready = true; g_media.copying = false; }
+    media_info_changed("NAV_MEDIA_TYPE_HDD");   // IN_USE_BY_NAVI: "Finished entering navigation files"
+    logf(ok ? "install: finished; the next start runs from the hard disk, the DVD may be removed\n"
+            : "install: the copy failed; the next start copies the disc again\n");
+}
+
+// A map disc inserted while running, confirmed by the user: copy it to the hard disk with the real
+// "Navigation data is being downloaded" screen, as the unit does with a newer map. The firmware is
+// already in navigation, so its HddUpdateRunning rule shows the animated overlay. The copy goes to
+// hdd/navdb.new (the map in use stays open and readable) and replaces hdd/navdb at the next start.
+void run_post_boot_install() {
+    std::string hdd_dir, source;
+    { std::lock_guard<std::mutex> lock(g_media.m); hdd_dir = g_media.hdd_dir; source = g_media.dvd_path; }
+
+    Disc src;
+    std::string error;
+    if (!src.open(source, error)) {
+        logf("insert dvd: cannot read the map disc (%s): %s\n", source.c_str(), error.c_str());
+        { std::lock_guard<std::mutex> lock(g_media.m); g_media.copying = false; g_media.hdd_ready = true; g_media.dvd_in = false; }
+        media_info_changed("NAV_MEDIA_TYPE_HDD");
+        return;
+    }
+    logf("insert dvd: copying the inserted map to the hard disk (%s -> %s.new)\n", source.c_str(), hdd_dir.c_str());
+
+    // the DVD is in use while it is copied, the HDD update is running
+    media_info_changed("NAV_MEDIA_TYPE_DVD");   // IN_USE_BY_NAVI (copying)
+    media_info_changed("NAV_MEDIA_TYPE_HDD");   // UPDATE_IN_PROGRESS, progress 0 (firmware: HddUpdateRunning)
+
+    // ask to eject the DVD now the HDD update is running: this is what makes the firmware show the
+    // "Navigation data is being downloaded" overlay. The firmware's rule net shows it (t116,
+    // Overlay_PO_NAV_TEMP_DVD_EJECT_NAVDATA_MAIN) on SystemEvent_NAV_DVD_EJECTED when an HDD update
+    // is running (the HddUpdateRunning event only set the flag that selects that screen). With the
+    // update running the firmware does not actually eject; it just shows the download and waits for
+    // the copy to finish. A short delay lets it process the update before the eject request.
+    std::this_thread::sleep_for(std::chrono::milliseconds(700));
+    notify(-1, kRequestMediaEject, "RequestMediaEjectNfy", O("RequestMediaEjectNfy", {{"navMediaType", E("NAV_MEDIA_TYPE_DVD")}}));
+
+    bool ok = copy_map_to_hdd(src, std::filesystem::u8path(hdd_dir + ".new"), g_dvd_info.number["VW"], true);
+
+    // finished: CONSISTENT clears the firmware's HddUpdateRunning (hides the download overlay), then
+    // IN_USE_BY_NAVI. The disc stays in the drive (CONSISTENT) -- the firmware shows "Finished
+    // entering navigation files, DVD may now be removed"; the user ejecting it removes it.
+    { std::lock_guard<std::mutex> lock(g_media.m); g_media.progress = 100; g_media.hdd_ready = true; g_media.copying = false; g_media.hdd_consistent = true; g_media.dvd_in_use = false; }
+    media_info_changed("NAV_MEDIA_TYPE_HDD");   // CONSISTENT
+    { std::lock_guard<std::mutex> lock(g_media.m); g_media.hdd_consistent = false; }
+    media_info_changed("NAV_MEDIA_TYPE_HDD");   // IN_USE_BY_NAVI
+    media_info_changed("NAV_MEDIA_TYPE_DVD");   // CONSISTENT: a valid disc still in the drive
+    logf(ok ? "insert dvd: finished; the new map is used from the next start, the DVD may be removed\n"
+            : "insert dvd: the copy failed; the map on the hard disk is kept\n");
+}
+
+// Start the post-boot copy once (guarded): the firmware confirmed the inserted disc. Called from the
+// commitMedia (continue with the new DVD) and commitCopyDatabase (copy to the hard disk) handlers --
+// whichever the firmware sends for the screen the user was on.
+void start_post_boot_copy() {
+    bool start = false;
+    {
+        std::lock_guard<std::mutex> lock(g_media.m);
+        if (g_media.dvd_in && g_media.insert_pending && !g_media.copying) {
+            g_media.insert_pending = false;
+            g_media.copying = true;
+            g_media.hdd_ready = false;
+            g_media.progress = 0;
+            start = true;
+        }
+    }
+    if (start) std::thread(run_post_boot_install).detach();
+}
+
+// The DVD was ejected: report the drive empty, then (when a map is on the hard disk) re-assert the
+// HDD database in use. The second notification is what closes the firmware's "the DVD will be
+// ejected now, please wait" screen -- its media handler sends SystemEvent_SYSTEM_MEDIA_EJECTED when
+// an HDD-in-use change arrives while a DVD eject is in progress -- and keeps navigation on the HDD
+// map (an empty/NONE notification instead would make it ask for a navigation DVD).
+void eject_dvd_done() {
+    media_info_changed("NAV_MEDIA_TYPE_DVD");   // the drive is empty now
+    bool hdd;
+    { std::lock_guard<std::mutex> lock(g_media.m); hdd = g_media.hdd_ready; }
+    if (hdd) media_info_changed("NAV_MEDIA_TYPE_HDD");   // IN_USE_BY_NAVI: navigation stays on the HDD map
+}
+
+// The unit's checks of a disc, the failed ones as "- <check>: <detail>" lines (empty: accepted).
+std::string disc_refusal(Disc& d) {
+    std::string settings, lib;
+    { std::lock_guard<std::mutex> lock(g_media.m); settings = g_media.settings; lib = g_media.firmware_lib; }
+    if (!disc_check_wanted(settings)) return "";
+    DiscCheck c = check_disc(d, lib);
+    if (c.accepted) return "";
+    std::string out;
+    for (const auto& it : c.items)
+        if (it.level == DiscCheck::kFail) out += "- " + it.name + ": " + it.detail + "\n";
+    return out.empty() ? "- refused\n" : out;
+}
+
+// Media > Insert disc (folder, drive or ISO) -- the host's "insertdvd <path>". The answer, one word
+// per line before "end": "nomap" (not a map disc: the media player takes it), "busy" (a map is being
+// copied), "refused" and the failed checks, or "ok" ("ok same": the map on the hard disk has the same
+// version). An accepted disc is reported to the firmware as the unit's engine does (SelectMedia: the
+// disc's version and the hard disk's). The firmware compares them itself: the same version only makes
+// the disc available, another one brings its "new navigation DVD" question; the user confirms.
+std::string insert_dvd(const std::string& path) {
+    Disc d;
+    std::string error;
+    if (path.empty() || !d.open(path, error)) return "nomap\n";
+    {
+        std::lock_guard<std::mutex> lock(g_media.m);
+        if (g_media.hdd_dir.empty()) return "nomap\n";
+        if (g_media.copying || g_media.sd_copying) return "busy\n";
+    }
+    std::string refused = disc_refusal(d);
+    if (!refused.empty()) {
+        logf("insert dvd: %s refused by the unit's checks\n%s", path.c_str(), refused.c_str());
+        return "refused\n" + refused;
+    }
+    DiscInfo info;
+    read_disc_info(d, info);
+    bool same = info.number["VW"] == g_info.number["VW"];
+    {
+        std::lock_guard<std::mutex> lock(g_media.m);
+        g_media.dvd_path = path;
+        g_media.dvd_in = true;
+        g_media.insert_pending = true;
+        g_media.dvd_in_use = false;
+        g_dvd_info = info;
+    }
+    logf("insert dvd: map disc %s, version %s (hard disk: %s)\n", path.c_str(), info.number["VW"].c_str(), g_info.number["VW"].c_str());
+    std::thread([] {
+        // a disc in the drive at start-up: wait until the firmware's media handler has registered
+        for (int i = 0; i < 600 && !has_listener_any(kSelectMedia); ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        media_info_changed("NAV_MEDIA_TYPE_DVD");   // CONSISTENT: a valid disc in the drive
+        Value sm = O("NavMediaSelectMedia", {{"navMediaVersionDVD", media_version(g_dvd_info)},
+                                             {"navMediaVersionOfSecondMedia", media_version()},
+                                             {"navSecondMediaType", E("NAV_MEDIA_TYPE_HDD")}});
+        notify(-1, kSelectMedia, "SelectMediaNfy", O("SelectMediaNfy", {{"navMediaSelectMedia", sm}}));
+    }).detach();
+    return same ? "ok same\n" : "ok\n";
+}
+
+// Media > Install map from SD card -- the host's "installmap <folder>": the unit's checks, then the
+// map copied to hdd/navdb.new in the background, used from the next start (no firmware screens).
+std::string install_sd_map(const std::string& path) {
+    Disc d;
+    std::string error;
+    if (path.empty() || !d.open(path, error)) return "nomap\n";
+    std::string hdd_dir;
+    {
+        std::lock_guard<std::mutex> lock(g_media.m);
+        if (g_media.hdd_dir.empty()) return "nomap\n";
+        if (g_media.copying || g_media.sd_copying) return "busy\n";
+        hdd_dir = g_media.hdd_dir;
+    }
+    std::string refused = disc_refusal(d);
+    if (!refused.empty()) return "refused\n" + refused;
+    DiscInfo info;
+    read_disc_info(d, info);
+    { std::lock_guard<std::mutex> lock(g_media.m); g_media.sd_copying = true; }
+    std::thread([path, hdd_dir, id = info.number["VW"]] {
+        Disc src;
+        std::string err;
+        bool ok = src.open(path, err) && copy_map_to_hdd(src, std::filesystem::u8path(hdd_dir + ".new"), id, false);
+        { std::lock_guard<std::mutex> lock(g_media.m); g_media.sd_copying = false; }
+        logf(ok ? "SD map: %s copied to the hard disk; used from the next start\n" : "SD map: copying %s failed\n", path.c_str());
+    }).detach();
+    return "ok\n";
+}
+
+// Media > Eject disc -- the host's "ejectdvd": refused while the disc is being copied.
+std::string eject_dvd() {
+    {
+        std::lock_guard<std::mutex> lock(g_media.m);
+        if (g_media.copying) return "busy\n";
+        if (!g_media.dvd_in) return "ok\n";
+        g_media.dvd_in = false;
+        g_media.insert_pending = false;
+        g_media.dvd_in_use = false;
+    }
+    logf("media: the map disc was ejected\n");
+    std::thread([] { eject_dvd_done(); }).detach();
+    return "ok\n";
+}
+
 Value guidance_sentence_value(const std::string& text, int64_t maneuver, double to_m, bool forced) {
     return O("GuidanceSentenceDescription",
              {{"sentenceDescriptionType", E("SENTENCE_DESCRIPTION_GUIDANCE")},
@@ -1577,16 +1950,58 @@ const std::map<std::string, Handler>& handlers() {
         {"GetMediaInfoReq",
          [](const Request& r) {
              std::string type = r.fields.str_of("navMediaType");
-             if (type == "NAV_MEDIA_TYPE_HDD") return O("GetMediaInfoRsp", {{"mediaInfo", media_info_hdd()}});
+             if (type == "NAV_MEDIA_TYPE_HDD" || type == "NAV_MEDIA_TYPE_DVD")
+                 return O("GetMediaInfoRsp", {{"mediaInfo", media_info(type)}});
              if (!g_check.accepted && type == "NAV_MEDIA_TYPE_NONE")
                  return O("GetMediaInfoRsp", {{"mediaInfo", O("NavMediaInfo", {{"navMediaType", E("NAV_MEDIA_TYPE_NONE")},
                                                                                 {"navMediaStateDB", E("NAV_MEDIA_STATE_DB_NONE_NAVI_DVD_INSERTED")}})}});
              return O("GetMediaInfoRsp", {{"mediaInfo", O("NavMediaInfo")}});
          }},
-        // the media navigation uses: the hard disk (the traffic client reads its database version)
+        // the medium navigation uses: the hard disk once installed; the DVD while it is being
+        // copied; none when the disc is refused
         {"GetCurrentMediaTypeReq",
          [](const Request&) {
-             return O("NavMediaTypeRsp", {{"navMediaType", E(g_check.accepted ? "NAV_MEDIA_TYPE_HDD" : "NAV_MEDIA_TYPE_NONE")}});
+             std::string t = "NAV_MEDIA_TYPE_NONE";
+             if (g_check.accepted) {
+                 std::lock_guard<std::mutex> lock(g_media.m);
+                 t = g_media.hdd_ready ? "NAV_MEDIA_TYPE_HDD" : g_media.dvd_in ? "NAV_MEDIA_TYPE_DVD" : "NAV_MEDIA_TYPE_NONE";
+             }
+             return O("NavMediaTypeRsp", {{"navMediaType", E(t)}});
+         }},
+        // the firmware confirms the copy (the user accepted the "copy to hard disk" popup). For a
+        // post-boot insert this starts the copy, which shows the "Navigation data is being
+        // downloaded" screen; for the boot-time install the copy is already running.
+        {"CommitCopyDatabaseReq",
+         [](const Request&) {
+             logf("media: firmware confirmed the copy to the hard disk\n");
+             start_post_boot_copy();
+             return Value();
+         }},
+        {"GetRequestCopyDatabaseReq",
+         [](const Request&) {
+             bool copying;
+             { std::lock_guard<std::mutex> lock(g_media.m); copying = g_media.copying; }
+             if (!copying) return O("GetRequestCopyDatabaseRsp", {{"navMediaRequestCopyDatabase", Value()}});
+             return O("GetRequestCopyDatabaseRsp",
+                      {{"navMediaRequestCopyDatabase", O("NavMediaRequestCopyDatabase", {{"navMediaVersionDVD", media_version(g_dvd_info)},
+                                                                                         {"navMediaVersionHDD", media_version()}})}});
+         }},
+        {"EjectMediaReq",
+         [](const Request& r) {
+             if (r.fields.str_of("navMediaType") == "NAV_MEDIA_TYPE_DVD") {
+                 { std::lock_guard<std::mutex> lock(g_media.m); g_media.dvd_in = false; g_media.dvd_in_use = false; }
+                 logf("media: DVD ejected after the install\n");
+                 std::thread([] { eject_dvd_done(); }).detach();
+             }
+             return Value();
+         }},
+        {"CommitMediaEjectReq",
+         [](const Request& r) {
+             if (r.fields.str_of("navMediaType") == "NAV_MEDIA_TYPE_DVD") {
+                 { std::lock_guard<std::mutex> lock(g_media.m); g_media.dvd_in = false; g_media.dvd_in_use = false; }
+                 std::thread([] { eject_dvd_done(); }).detach();
+             }
+             return Value();
          }},
 
         // the car's position: GPS 3D fix, on a street
@@ -2733,6 +3148,28 @@ void serve_client(SOCKET c, const Service* svc, int conn) {
         const Exchange* ex = req ? g_proto.exchange(req->name, handle) : nullptr;
         const Type* rsp = ex ? g_proto.type(ex->response) : nullptr;
         if (!rsp) {
+            // commitMedia (CommitMediaRsp): the generated protocol table has no exchange for it (its
+            // name ends in Rsp, so it is not recognised as a request). The firmware sends it when the
+            // user chooses to continue with a newly inserted DVD, and blocks on a void reply; answer
+            // it so the flow reaches the "install or use the DVD temporarily?" popup. The copy itself
+            // starts only when the user picks Install (commitCopyDatabase), not here.
+            const Type* commit_media = g_proto.type("CommitMediaRsp");
+            const Type* void_rsp = g_proto.type("MsgResultVoid");
+            if (commit_media && void_rsp && id == commit_media->message_id) {
+                logf("[%s #%d] commitMedia (continue with the new DVD)\n", svc->name, conn);
+                Writer w;
+                w.i32(void_rsp->message_id);
+                w.i32(seq);
+                w.i32(listener);
+                w.i32(handle);
+                g_proto.encode_message(w, *void_rsp, Value(), next_handle);
+                session->send(w);
+                // the engine now uses the new DVD as its database: report it in use, so the firmware
+                // continues to the "install or use the DVD temporarily?" popup
+                { std::lock_guard<std::mutex> lock(g_media.m); g_media.dvd_in_use = true; }
+                std::thread([] { media_info_changed("NAV_MEDIA_TYPE_DVD"); }).detach();
+                continue;
+            }
             logf("[%s #%d] UNKNOWN msg id=%d seq=%d listener=%d handle=%d (%d bytes)\n", svc->name, conn, id, seq, listener,
                  handle, size - 16);
             continue;
@@ -2857,6 +3294,15 @@ void serve_host(SOCKET c) {
             std::string reply = "end\n";
             if (cmd == "traffic") {
                 reply = traffic_lines();
+            } else if (cmd.rfind("insertdvd ", 0) == 0) {   // Media > Insert disc (folder, drive, ISO)
+                reply = insert_dvd(cmd.substr(10)) + "end\n";
+            } else if (cmd.rfind("installmap ", 0) == 0) {   // Media > Install map from SD card
+                reply = install_sd_map(cmd.substr(11)) + "end\n";
+            } else if (cmd == "ejectdvd") {   // Media > Eject disc
+                reply = eject_dvd() + "end\n";
+            } else if (cmd == "dvd") {   // is the map disc still in? (the firmware may have ejected it)
+                std::lock_guard<std::mutex> lock(g_media.m);
+                reply = g_media.dvd_in ? "in\nend\n" : "out\nend\n";
             } else if (cmd == "drive") {   // the simulated drive: guided or not, the car's speed (km/h)
                 bool guided;
                 {
@@ -3074,17 +3520,34 @@ int main(int argc, char** argv) {
         logf("protocol table: %s (fwstub.Setup writes it)\n", error.c_str());
         return 1;
     }
-    if (!g_disc.open(argv[3], error) || !g_addr.load(g_disc, error) || !g_net.open(g_disc, g_addr, error)) {
-        logf("map disc: %s\n", error.c_str());
-        return 1;
-    }
-    std::string map_config, firmware_lib, settings;
+    std::string map_config, firmware_lib, settings, hdd_dir;
     std::vector<std::string> pos;
     for (int k = 4; k < argc; ++k) {
         if (std::string(argv[k]) == "--map-config" && k + 1 < argc) map_config = argv[++k];
         else if (std::string(argv[k]) == "--firmware-lib" && k + 1 < argc) firmware_lib = argv[++k];
         else if (std::string(argv[k]) == "--settings" && k + 1 < argc) settings = argv[++k];
+        else if (std::string(argv[k]) == "--hdd" && k + 1 < argc) hdd_dir = argv[++k];
         else pos.push_back(argv[k]);
+    }
+    // navigation runs from the map on the hard disk (hdd_dir), as on the unit. A complete copy made
+    // while the last session ran (hdd/navdb.new, from a disc inserted then or the SD card) replaces
+    // it first. With no map there yet, the map disc runs navigation and is copied in (run_install).
+    auto exists_path = [](const std::string& pth) {
+        return GetFileAttributesW(std::filesystem::u8path(pth).wstring().c_str()) != INVALID_FILE_ATTRIBUTES;
+    };
+    if (!hdd_dir.empty() && exists_path(hdd_dir + ".new/files.cfg") && exists_path(hdd_dir + ".new/navdb.id")) {
+        std::error_code ec;
+        std::filesystem::remove_all(std::filesystem::u8path(hdd_dir), ec);
+        std::filesystem::rename(std::filesystem::u8path(hdd_dir + ".new"), std::filesystem::u8path(hdd_dir), ec);
+        logf(ec ? "hard disk: the new map copy could not replace the old one (%s)\n"
+                : "hard disk: the map copied last session is now installed (%s)\n", hdd_dir.c_str());
+    }
+    bool hdd_installed = !hdd_dir.empty() && exists_path(hdd_dir + "/files.cfg") && exists_path(hdd_dir + "/navdb.id");
+    std::string open_path = hdd_installed ? hdd_dir : std::string(argv[3]);
+    if (hdd_installed) logf("running from the map on the hard disk: %s\n", open_path.c_str());
+    if (!g_disc.open(open_path, error) || !g_addr.load(g_disc, error) || !g_net.open(g_disc, g_addr, error)) {
+        logf("map disc: %s\n", error.c_str());
+        return 1;
     }
     if (!disc_check_wanted(settings)) {
         g_check = DiscCheck();
@@ -3108,9 +3571,27 @@ int main(int argc, char** argv) {
     logf("background map (eeuz.fea): %s, %d layers\n", fea ? "read" : "missing", static_cast<int>(g_fea.layers().size()));
     g_map.start(&g_net, fea ? &g_fea : nullptr, map_config, [](const std::string& m) { logf("%s\n", m.c_str()); });
     g_map.car(g_car.lat, g_car.lon, g_car.heading);
-    read_disc_info();
+    read_disc_info(g_disc, g_info);
+    {
+        std::lock_guard<std::mutex> lock(g_media.m);
+        g_media.hdd_dir = hdd_dir;
+        g_media.settings = settings;
+        g_media.firmware_lib = firmware_lib;
+    }
+    // no map on the hard disk yet: the map disc is in the drive and is copied there, if the unit
+    // would use it
+    if (!hdd_dir.empty() && !hdd_installed && g_check.accepted) {
+        std::lock_guard<std::mutex> lock(g_media.m);
+        g_media.dvd_path = argv[3];
+        g_dvd_info = g_info;
+        g_media.copying = true;
+        g_media.hdd_ready = false;
+        g_media.dvd_in = true;
+        g_media.progress = 0;
+        logf("install: a new map DVD -> it will be copied to the hard disk (%s)\n", hdd_dir.c_str());
+    }
     const Country* here = g_addr.country_at(g_car.lon, g_car.lat);
-    logf("map disc %s: %s, %s, version %s (%s); %d countries; the car at %.5f, %.5f in %s\n", argv[3], g_info.area.c_str(),
+    logf("map %s: %s, %s, version %s (%s); %d countries; the car at %.5f, %.5f in %s\n", open_path.c_str(), g_info.area.c_str(),
          g_info.supplier.c_str(), g_info.number["VW"].c_str(), g_info.part["VW"].c_str(),
          static_cast<int>(g_addr.countries().size()), g_car.lat, g_car.lon, here ? here->name.c_str() : "?");
     std::thread([] {
@@ -3130,6 +3611,11 @@ int main(int argc, char** argv) {
     std::vector<std::thread> threads;
     for (const Service& svc : kServices) threads.emplace_back(listen_service, &svc);
     threads.emplace_back(listen_host);   // the host's queries (traffic)
+    {
+        bool copy;
+        { std::lock_guard<std::mutex> lock(g_media.m); copy = g_media.copying; }
+        if (copy) std::thread(run_install).detach();
+    }
     for (auto& t : threads) t.join();
     WSACleanup();
     return 0;

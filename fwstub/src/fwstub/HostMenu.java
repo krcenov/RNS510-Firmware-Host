@@ -135,7 +135,17 @@ final class HostMenu {
         else Media.emptySd();
         String disc = SETTINGS.getProperty("disc");
         String discPath = disc != null && disc.startsWith(Media.AUDIO_CD) ? disc.substring(Media.AUDIO_CD.length()) : disc;
-        Media.insertDisc(discPath != null && new java.io.File(discPath).exists() ? disc : null);
+        Media.changeDisc(discPath != null && new java.io.File(discPath).exists() ? disc : null);
+    }
+
+    /** One disc into the drive (null: ejected), kept for the next start when the drive took it:
+     *  a map disc goes to navigation (its checks and its install question), any other to the
+     *  media player (Media.changeDisc). */
+    static void putDisc(String disc) {
+        if (!Media.changeDisc(disc)) return;
+        if (disc == null) SETTINGS.remove("disc");
+        else SETTINGS.setProperty("disc", disc);
+        save();
     }
 
     /** The HMI's language: the registry value, which LabelManager reads at run-up; then its
@@ -532,9 +542,7 @@ final class HostMenu {
             String folder = chooseFolder("Folder or drive (e.g. D:\\, a real disc) to use as the disc", SETTINGS.getProperty("disc"));
             if (folder == null) return;
             Agent.note("host: menu", "disc " + folder);
-            SETTINGS.setProperty("disc", folder);
-            save();
-            APPLY.execute(() -> Media.insertDisc(folder));
+            APPLY.execute(() -> putDisc(folder));
         });
         media.add(discInsert);
         java.awt.MenuItem isoInsert = new java.awt.MenuItem("Insert disc (ISO image)...");
@@ -545,9 +553,7 @@ final class HostMenu {
             if (chooser.showOpenDialog(null) != javax.swing.JFileChooser.APPROVE_OPTION) return;
             String iso = chooser.getSelectedFile().getAbsolutePath();
             Agent.note("host: menu", "disc " + iso);
-            SETTINGS.setProperty("disc", iso);
-            save();
-            APPLY.execute(() -> Media.insertDisc(iso));
+            APPLY.execute(() -> putDisc(iso));
         });
         media.add(isoInsert);
         java.awt.MenuItem cdInsert = new java.awt.MenuItem("Insert audio CD (folder of audio files)...");
@@ -555,17 +561,13 @@ final class HostMenu {
             String folder = chooseFolder("Folder of audio files to play as an audio CD (its tracks in name order)", SETTINGS.getProperty("disc"));
             if (folder == null) return;
             Agent.note("host: menu", "audio CD " + folder);
-            SETTINGS.setProperty("disc", Media.AUDIO_CD + folder);
-            save();
-            APPLY.execute(() -> Media.insertDisc(Media.AUDIO_CD + folder));
+            APPLY.execute(() -> putDisc(Media.AUDIO_CD + folder));
         });
         media.add(cdInsert);
         java.awt.MenuItem discEject = new java.awt.MenuItem("Eject disc");
         discEject.addActionListener(e -> {
             Agent.note("host: menu", "disc ejected");
-            SETTINGS.remove("disc");
-            save();
-            APPLY.execute(() -> Media.insertDisc(null));
+            APPLY.execute(() -> putDisc(null));
         });
         media.add(discEject);
         media.addSeparator();
@@ -591,6 +593,36 @@ final class HostMenu {
             Agent.note("host: map disc checks", (on ? "on" : "off") + " (from the next start)");
         });
         media.add(discCheck);
+        media.addSeparator();
+        // Install a map from the SD card (the folder, or a subfolder that holds files.cfg): navserver
+        // checks it as the unit does and copies it to the hard disk in the background; it is used
+        // from the next start, as the unit runs the map it copied to its hard disk.
+        java.awt.MenuItem mapInstall = new java.awt.MenuItem("Install map from SD card (folder)...");
+        mapInstall.addActionListener(e -> {
+            String start = SETTINGS.getProperty("mapsd", SETTINGS.getProperty("sd"));   // the last SD map folder
+            String folder = chooseFolder("Folder (the SD card, or its map folder) that holds the map (files.cfg)", start);
+            if (folder == null) return;
+            String map = findMap(folder);
+            if (map == null) {
+                javax.swing.JOptionPane.showMessageDialog(null, "No map (files.cfg) in that folder or its subfolders.",
+                                                          "RNS510 Firmware Host", javax.swing.JOptionPane.WARNING_MESSAGE);
+                return;
+            }
+            SETTINGS.setProperty("mapsd", folder);
+            save();
+            APPLY.execute(() -> {
+                String r = Media.navAsk("installmap " + map);
+                Agent.note("host: install map from SD", map + ": " + (r == null ? "navigation not running" : r.trim()));
+                if (r == null) Media.tell("Navigation is not running, so the map cannot be copied now.", true);
+                else if (r.startsWith("ok")) Media.tell("Copying the map to the hard disk:\n" + map
+                    + "\n\nIt is used from the next start, as the unit uses the map it copied to its hard disk.", false);
+                else if (r.startsWith("busy")) Media.tell("A map is being copied to the hard disk. Try again when it has finished.", true);
+                else if (r.startsWith("refused")) Media.tell("The unit would refuse this map:\n" + map
+                    + "\n\nFailed checks:\n" + r.substring(r.indexOf('\n') + 1), true);
+                else Media.tell("No map that navigation can read in:\n" + map, true);
+            });
+        });
+        media.add(mapInstall);
         bar.add(media);
         bar.add(PhoneMenu.create());
         return bar;
@@ -634,6 +666,20 @@ final class HostMenu {
         if (cam != null) m.add(cam);
         m.add(file);
         return m;
+    }
+
+    /** The map in a folder: the folder itself if it holds files.cfg, else the first subfolder
+     *  (one level) that does; null if none. (An SD map may sit in its own folder on the card.) */
+    static String findMap(String folder) {
+        java.io.File f = new java.io.File(folder);
+        if (new java.io.File(f, "files.cfg").isFile()) return f.getAbsolutePath();
+        java.io.File[] subs = f.listFiles(java.io.File::isDirectory);
+        if (subs != null) {
+            java.util.Arrays.sort(subs);
+            for (java.io.File sub : subs)
+                if (new java.io.File(sub, "files.cfg").isFile()) return sub.getAbsolutePath();
+        }
+        return null;
     }
 
     static String chooseFolder(String title, String start) {

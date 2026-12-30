@@ -81,8 +81,12 @@ On the first start it unpacks its own files to `%LOCALAPPDATA%\RNS510FirmwareHos
 and writes the unit's flash for that firmware from the disc's `A_HDD.FRG` to
 `%LOCALAPPDATA%\RNS510FirmwareHost\firmware\<id>`; the firmware keeps its settings
 there. Each start maps that folder to a free drive letter (the unit's root), writes the
-protocol table from the firmware's own jars, starts navserver on the map disc and then
-the firmware. Closing the firmware's window ends it all. Other options: `--sandbox
+protocol table from the firmware's own jars, starts navserver and then the firmware.
+Navigation runs from the map on the unit's hard disk (`hdd\navdb` in that folder), as on
+the unit: on the first start the map disc is copied there. A map disc inserted later
+(Media > Insert disc, a folder, drive or ISO) gets the unit's checks and its "New
+navigation DVD" question; an installed map is used from the next start. Closing the
+firmware's window ends it all. Other options: `--sandbox
 <folder>`, `--log <file>`, `--no-dialogs`, `--java <java.exe>`.
 
 ---
