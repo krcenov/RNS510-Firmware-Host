@@ -138,6 +138,15 @@ final class HostMenu {
         String sd = SETTINGS.getProperty("sd");
         if (sd != null && new java.io.File(sd).isDirectory()) Media.insertSd(sd);
         else Media.emptySd();
+        // the disc the launcher put in the drive at this start (--maps, or chosen; "-": none)
+        // replaces the one kept from the last session: it goes in as any disc does, so a map disc
+        // gets the unit's checks and, with another map on the hard disk, its question
+        String start = System.getProperty("fwstub.startdisc", "");
+        if (!start.isEmpty()) {
+            if (start.equals("-")) SETTINGS.remove("disc");
+            else SETTINGS.setProperty("disc", start);
+            save();
+        }
         String disc = SETTINGS.getProperty("disc");
         String discPath = disc != null && disc.startsWith(Media.AUDIO_CD) ? disc.substring(Media.AUDIO_CD.length()) : disc;
         Media.changeDisc(discPath != null && new java.io.File(discPath).exists() ? disc : null);

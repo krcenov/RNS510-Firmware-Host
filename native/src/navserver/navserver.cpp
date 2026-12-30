@@ -907,6 +907,9 @@ std::string insert_dvd(const std::string& path) {
     {
         std::lock_guard<std::mutex> lock(g_media.m);
         if (g_media.hdd_dir.empty()) return "nomap\n";
+        // the disc already in the drive (the start-up disc, being copied to an empty hard disk or
+        // in use): nothing changes
+        if (g_media.dvd_in && _stricmp(g_media.dvd_path.c_str(), path.c_str()) == 0) return "ok\n";
         if (g_media.copying || g_media.sd_copying) return "busy\n";
     }
     std::string refused = disc_refusal(d);
@@ -3683,6 +3686,24 @@ int main(int argc, char** argv) {
                 : "hard disk: the map copied last session is now installed (%s)\n", hdd_dir.c_str());
     }
     bool hdd_installed = !hdd_dir.empty() && exists_path(hdd_dir + "/files.cfg") && exists_path(hdd_dir + "/navdb.id");
+    // The unit's test of its copy at start (TestHDD, 0xF73F01AC): the copy must have finished (its
+    // hddstatus byte 1; here navdb.id) and pass the same checks as a disc (CDROM.TOC's version and
+    // customer, GetDatabaseVersion + IsValidCustomer(HDD)). A copy that fails is no copy: the
+    // status goes to 0, navigation asks for the DVD, and a map disc inserted then is copied at once
+    // without a question (TestAndCopyDVDtoHDD), whatever its number -- also the same as the copy's.
+    if (hdd_installed && disc_check_wanted(settings)) {
+        Disc copy;
+        std::string e;
+        if (copy.open(hdd_dir, e)) {
+            DiscCheck c = check_disc(copy, firmware_lib);
+            if (!c.accepted) {
+                hdd_installed = false;
+                logf("hard disk: the map copied there fails the unit's checks; the unit treats it as no map\n");
+                for (const auto& it : c.items)
+                    if (it.level == DiscCheck::kFail) logf("hard disk: - %s: %s\n", it.name.c_str(), it.detail.c_str());
+            }
+        }
+    }
     const std::string disc_arg = argv[3];
     const bool disc_in = !disc_arg.empty() && disc_arg != "-";   // a map disc in the drive at start-up
     g_map_config = map_config;

@@ -646,6 +646,7 @@ std::string tail(const std::string& s, size_t n) { return s.size() > n ? s.subst
 struct Options {
     std::wstring firmware, maps, mixer, sandbox, log, java, check;
     bool choose = false, check_disc = false;
+    bool maps_chosen = false;   // the map disc given (--maps) or chosen this time, not just remembered
 };
 
 Options parse(int argc, wchar_t** argv) {
@@ -854,7 +855,9 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     if (o.maps == L"-") {
         o.maps.clear();
         settings["maps"] = "-";
+        o.maps_chosen = true;
     } else if (!o.maps.empty()) {
+        o.maps_chosen = true;
         o.maps = full(o.maps);
         if (!exists(o.maps)) fail("not found: " + utf8(o.maps));
         settings["maps"] = utf8(o.maps);
@@ -863,6 +866,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     } else if (g_dialogs) {
         o.maps = choose_file(L"Choose the map disc in the drive (ISO, or files.cfg in its folder); Cancel: no disc", kMapsFilter);
         if (!o.maps.empty()) o.maps = full(o.maps);
+        o.maps_chosen = true;
         settings["maps"] = o.maps.empty() ? "-" : utf8(o.maps);
     }
     if (ends_with_ci(o.maps, L"files.cfg")) o.maps = parent(o.maps);
@@ -1045,6 +1049,9 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
                         L"-Dorg.osgi.framework.os.name=VxWorks", L"-Dorg.osgi.framework.processor=ppc",
                         L"-Dfwstub.trace=" + env(L"FWTRACE"),
                         L"-Dfwstub.context=" + env(L"FWCTX"), L"-Djava.io.tmpdir=" + R + L"tmp",
+                        // the disc put in the drive at this start (- none): the agent's drive takes it,
+                        // also when the hard disk holds a map (navserver uses it only when it has none)
+                        L"-Dfwstub.startdisc=" + (o.maps_chosen ? (o.maps.empty() ? std::wstring(L"-") : o.maps) : std::wstring()),
                         L"-Djava.awt.headless=false", L"-Dsun.java2d.d3d=false", L"-cp", cp, L"vdo.rio.impl.fwk.Main"},
                        R + L"tffs0\\data", log, &jvm_pid);
     write_pid(sandbox + L"\\jvm.pid", jvm_pid);
