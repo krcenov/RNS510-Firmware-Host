@@ -2,7 +2,7 @@
 // Licensed under the PolyForm Noncommercial License 1.0.0 (see LICENSE).
 // rns510host.exe -- boots the unit's firmware from a firmware update disc and a map disc.
 //
-//   rns510host [--firmware <disc>] [--maps <disc>] [--mixer <older firmware disc>]
+//   rns510host [--firmware <disc>] [--maps <disc> | --maps -] [--mixer <older firmware disc>]
 //              [--sandbox <folder>] [--log <file>] [--choose] [--no-dialogs] [--java <java.exe>]
 //   rns510host --check-disc [<map disc>] [--firmware <disc>] [--no-dialogs]
 //
@@ -669,7 +669,7 @@ Options parse(int argc, wchar_t** argv) {
             if (i + 1 < argc && std::wstring(argv[i + 1]).rfind(L"--", 0) != 0) o.check = argv[++i];
         } else
             fail("unknown argument " + utf8(a) +
-                 "\n\nrns510host [--firmware <disc>] [--maps <disc>] [--mixer <older firmware disc>] "
+                 "\n\nrns510host [--firmware <disc>] [--maps <disc> | --maps - (none)] [--mixer <older firmware disc>] "
                  "[--sandbox <folder>] [--log <file>] [--choose] [--no-dialogs] [--java <java.exe>]"
                  "\nrns510host --check-disc [<map disc>] [--firmware <disc>] [--no-dialogs]");
     }
@@ -724,7 +724,7 @@ bool unzip_into(const nav::Bytes& z, const std::wstring& root, int& files) {
 
 void install_voices(const std::wstring& maps, const std::wstring& sandbox) {
     std::wstring marker = sandbox + L"\\tffs0\\data\\speech\\speech.id";
-    std::string id = utf8(maps) + "\n";
+    std::string id = utf8(maps) + " " + read_text(maps + L"\\navdb.id") + "\n";   // a new map on the hard disk counts
     if (read_text(marker) == id) return;
     nav::Disc disc;
     std::string error;
@@ -848,7 +848,23 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         settings[key] = utf8(v);
     };
     pick(o.firmware, "firmware", L"Choose the firmware update disc (ISO, or its A_HDD.FRG)", kFirmwareFilter);
-    pick(o.maps, "maps", L"Choose the map disc (ISO, or files.cfg in its folder)", kMapsFilter);
+    // The map disc in the drive at start-up: optional, as on the unit, which starts without one
+    // (navigation then runs from the map on its hard disk, or asks for the navigation DVD).
+    // Cancel = the drive empty, kept as "-" until --choose asks again.
+    if (o.maps == L"-") {
+        o.maps.clear();
+        settings["maps"] = "-";
+    } else if (!o.maps.empty()) {
+        o.maps = full(o.maps);
+        if (!exists(o.maps)) fail("not found: " + utf8(o.maps));
+        settings["maps"] = utf8(o.maps);
+    } else if (!o.choose && settings.count("maps") && (settings["maps"] == "-" || exists(wide(settings["maps"])))) {
+        if (settings["maps"] != "-") o.maps = wide(settings["maps"]);
+    } else if (g_dialogs) {
+        o.maps = choose_file(L"Choose the map disc in the drive (ISO, or files.cfg in its folder); Cancel: no disc", kMapsFilter);
+        if (!o.maps.empty()) o.maps = full(o.maps);
+        settings["maps"] = o.maps.empty() ? "-" : utf8(o.maps);
+    }
     if (ends_with_ci(o.maps, L"files.cfg")) o.maps = parent(o.maps);
     if (!o.mixer.empty()) settings["mixer"] = utf8(full(o.mixer));
     write_ini(ini, settings);
@@ -877,7 +893,12 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         write_file(marker, s.data(), s.size());
     }
 
-    install_voices(o.maps, sandbox);   // the navigation's voice prompts, from the map disc
+    // the navigation's voice prompts: from the map navigation runs from (the hard disk's, else the disc)
+    {
+        std::wstring hdd = sandbox + L"\\hdd\\navdb";
+        if (exists(hdd + L"\\files.cfg") && exists(hdd + L"\\navdb.id")) install_voices(hdd, sandbox);
+        else if (!o.maps.empty()) install_voices(o.maps, sandbox);
+    }
 
     // the multimedia layer's mixer and scheduler files, from an older firmware's image
     std::wstring data = sandbox + L"\\tffs0\\data";
@@ -970,12 +991,12 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     if (code != 0) fail("fwstub.Setup failed:\n" + tail(read_text(sandbox + L"\\setup.log"), 1500));
 
     // navserver on the map disc
-    g_progress.step(L"Starting the navigation engine on the map disc...");
+    g_progress.step(L"Starting the navigation engine...");
     DWORD nav_pid = 0;
     std::wstring nav_log = sandbox + L"\\navserver.log";
     DeleteFileW(nav_log.c_str());
     HANDLE nav = start(app + L"\\navserver.exe",
-                       {R + L"navserver.log", R + L"navproto.txt", o.maps, L"--map-config",
+                       {R + L"navserver.log", R + L"navproto.txt", o.maps.empty() ? std::wstring(L"-") : o.maps, L"--map-config",
                         R + L"tffs0\\data\\map\\mapconfig_day.xml", L"--firmware-lib", R + L"tffs0\\lib\\Arriba",
                         L"--settings", R + L"host.properties", L"--hdd", R + L"hdd\\navdb"},
                        app, sandbox + L"\\navserver.out", &nav_pid);
@@ -985,7 +1006,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         if (WaitForSingleObject(nav, 100) == WAIT_OBJECT_0 || i > 600)
             fail("navserver didn't start:\n" + tail(read_text(nav_log), 1500));
     }
-    show_disc_failures(read_text(nav_log), o.maps);
+    if (!o.maps.empty()) show_disc_failures(read_text(nav_log), o.maps);
 
     // the unit's file players (MP3/WMA), for the firmware's FilePlayer through the host
     DWORD media_pid = 0;

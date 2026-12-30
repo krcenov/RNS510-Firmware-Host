@@ -72,10 +72,14 @@ Nothing from the firmware or the map disc is ever committed; `firmware_re/` is g
 
 ## Running
 
-Start `rns510host.exe` and choose the firmware disc and the map disc (it remembers them;
-`--choose` asks again), or name them:
+Start `rns510host.exe` and choose the firmware disc and, if you like, the map disc in the
+drive (it remembers them; `--choose` asks again), or name them:
 
     rns510host --firmware 6276_original_update.iso --maps CD_8555.ISO [--mixer 268x.nrg]
+
+The map disc is optional, as on the unit: without one (Cancel, or `--maps -`) and with no
+map on the hard disk the unit starts, Navigation is greyed out and it asks for the
+navigation DVD; inserting one then (Media > Insert disc) copies it to the hard disk.
 
 On the first start it unpacks its own files to `%LOCALAPPDATA%\RNS510FirmwareHost\app`
 and writes the unit's flash for that firmware from the disc's `A_HDD.FRG` to
@@ -83,7 +87,8 @@ and writes the unit's flash for that firmware from the disc's `A_HDD.FRG` to
 there. Each start maps that folder to a free drive letter (the unit's root), writes the
 protocol table from the firmware's own jars, starts navserver and then the firmware.
 Navigation runs from the map on the unit's hard disk (`hdd\navdb` in that folder), as on
-the unit: on the first start the map disc is copied there. A map disc inserted later
+the unit: a map disc inserted while the disk is empty is copied there at once ("Navigation
+data is being downloaded") and used straight away. A map disc inserted later
 (Media > Insert disc, a folder, drive or ISO) gets the unit's checks and its "New
 navigation DVD" question; an installed map is used from the next start. Closing the
 firmware's window ends it all. Other options: `--sandbox

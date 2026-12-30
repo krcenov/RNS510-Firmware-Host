@@ -9,9 +9,10 @@
 # (the map view, POIs, house numbers).
 # The discs (image or folder), e.g. set in tools/local.sh (not in git): RNS510_FIRMWARE (the
 # firmware update disc or its A_HDD.FRG), RNS510_DISC (the map disc), RNS510_MIXER (optional:
-# an older firmware for the mixer files).
+# an older firmware for the mixer files). MAPS=- starts with the drive empty (MAPS=<disc>: that one).
 H=$(cd "$(dirname "$0")/.." && pwd)
 [ -f "$H/tools/local.sh" ] && . "$H/tools/local.sh"
+[ -n "$MAPS" ] && RNS510_DISC=$MAPS
 : "${RNS510_FIRMWARE:?set RNS510_FIRMWARE to the firmware update disc (e.g. in tools/local.sh)}"
 : "${RNS510_DISC:?set RNS510_DISC to the map disc folder or ISO (e.g. in tools/local.sh)}"
 S=$H/firmware_re/sandbox
@@ -31,7 +32,7 @@ python "$H/native/package.py" 2>&1 | grep -i " error\|error C\|missing\|not foun
 rm -f navserver.log jvm.pid
 set -- "$1" "${2:-}" "${3:-}"
 (FWTRACE="$3" "$H/native/bin/rns510host.exe" --no-dialogs --firmware "$(cygpath -w "$RNS510_FIRMWARE")" \
-  --maps "$(cygpath -w "$RNS510_DISC")" ${RNS510_MIXER:+--mixer "$(cygpath -w "$RNS510_MIXER")"} \
+  --maps "$([ "$RNS510_DISC" = - ] && echo - || cygpath -w "$RNS510_DISC")" ${RNS510_MIXER:+--mixer "$(cygpath -w "$RNS510_MIXER")"} \
   --sandbox "$(cygpath -w "$S")" --log "$(cygpath -w "$S/$1.log")" </dev/null > launcher.out 2>&1 &)
 for i in $(seq 1 120); do [ -s jvm.pid ] && break; grep -q "^error" launcher.out && break; sleep 1; done
 grep "^error" -A5 launcher.out && exit 1

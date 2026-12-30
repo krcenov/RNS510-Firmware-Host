@@ -50,6 +50,8 @@
 using namespace nav;
 
 bool disc_check_wanted(const std::string& settings);   // host.properties disccheck (below)
+bool load_map(const std::string& path, std::string& error);   // (below)
+std::atomic<bool> g_nomap{false};   // no map at all (empty hard disk, no map disc): no database
 namespace {
 
 struct Service {
@@ -122,6 +124,21 @@ Value car_position() {
                           {"speed", R(g_car.speed)},
                           {"validity", I(15)},
                           {"datasource", E("DS_REAL_SENSOR")}});
+}
+
+// The car's street address (StreetAddressType): from the map; empty without one (the HMI reads its
+// fields either way).
+Value car_street_address() {
+    std::string country, iso2, town, street;
+    if (!g_nomap) {
+        const Country* c = g_addr.country_at(g_car.lon, g_car.lat);
+        City city = g_addr.nearest_city(g_car.lon, g_car.lat);
+        street = g_addr.road_name(g_addr.nearest_road(g_car.lon, g_car.lat, 0.01));
+        town = city.name.substr(0, city.name.find(','));
+        if (c) country = c->name, iso2 = c->iso2;
+    }
+    return O("StreetAddressType", {{"country", S(country)}, {"city", S(town)}, {"street", S(street)}, {"iso2CountryCode", S(iso2)},
+                                   {"positionProperty", E("POSITION_PROPERTY_URBAN")}, {"datasource", E("DS_REAL_SENSOR")}});
 }
 
 // MapMatchingPosition(position, MapMatchingResult(on road, street, fully attributed))
@@ -682,6 +699,8 @@ void notify(int32_t handle, int32_t aspect, const std::string& type, const Value
 // The media aspect ids (vdo/nav/api/media/aspect/*Aspect.ID): 1 eject request, 2 info changed,
 // 3 copy request, 4 select media (a new disc compared with the HDD/corridor).
 constexpr int32_t kRequestMediaEject = 1, kMediaInfoChanged = 2, kRequestCopyDatabase = 3, kSelectMedia = 4;
+// positioning aspect ids (vdo/nav/api/positioning/aspect/*Aspect.ID)
+constexpr int32_t kStreetAddress = 37121, kMapMatchingPosition = 37122;
 
 void media_info_changed(const std::string& type) {
     notify(-1, kMediaInfoChanged, "MediaInfoChangedNfy", O("MediaInfoChangedNfy", {{"mediaInfo", media_info(type)}}));
@@ -860,6 +879,8 @@ void eject_dvd_done() {
     if (hdd) media_info_changed("NAV_MEDIA_TYPE_HDD");   // IN_USE_BY_NAVI: navigation stays on the HDD map
 }
 
+void run_first_install();   // (below)
+
 // The unit's checks of a disc, the failed ones as "- <check>: <detail>" lines (empty: accepted).
 std::string disc_refusal(Disc& d) {
     std::string settings, lib;
@@ -895,6 +916,22 @@ std::string insert_dvd(const std::string& path) {
     }
     DiscInfo info;
     read_disc_info(d, info);
+    if (g_nomap) {   // an empty hard disk: copied at once (run_first_install)
+        {
+            std::lock_guard<std::mutex> lock(g_media.m);
+            g_media.dvd_path = path;
+            g_media.dvd_in = true;
+            g_media.insert_pending = false;
+            g_media.dvd_in_use = false;
+            g_media.copying = true;
+            g_media.hdd_ready = false;
+            g_media.progress = 0;
+            g_dvd_info = info;
+        }
+        logf("insert dvd: map disc %s, version %s, onto the empty hard disk\n", path.c_str(), info.number["VW"].c_str());
+        std::thread(run_first_install).detach();
+        return "ok\n";
+    }
     bool same = info.number["VW"] == g_info.number["VW"];
     {
         std::lock_guard<std::mutex> lock(g_media.m);
@@ -916,6 +953,42 @@ std::string insert_dvd(const std::string& path) {
         notify(-1, kSelectMedia, "SelectMediaNfy", O("SelectMediaNfy", {{"navMediaSelectMedia", sm}}));
     }).detach();
     return same ? "ok same\n" : "ok\n";
+}
+
+// The first map for an empty hard disk. The engine asks only when the hard disk holds another map
+// (TestAndCopyDVDtoHDD compares the disc numbers); with none it copies at once. So does the host:
+// the disc goes to hdd/navdb with the firmware's copy state, progress and download screen, and
+// navigation then runs from the copy at once -- nothing of a map was open before.
+void run_first_install() {
+    for (int i = 0; i < 600 && !has_listener_any(kMediaInfoChanged); ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    std::string hdd_dir, source;
+    { std::lock_guard<std::mutex> lock(g_media.m); hdd_dir = g_media.hdd_dir; source = g_media.dvd_path; }
+    logf("install: the first map, %s -> %s\n", source.c_str(), hdd_dir.c_str());
+    g_check.accepted = true;   // the disc passed the unit's checks: the hard disk's state is the copy's now
+    media_info_changed("NAV_MEDIA_TYPE_DVD");   // IN_USE_BY_NAVI (copying)
+    media_info_changed("NAV_MEDIA_TYPE_HDD");   // UPDATE_IN_PROGRESS, progress 0
+    // the eject request with the update running brings the "Navigation data is being downloaded"
+    // screen (see run_post_boot_install)
+    std::this_thread::sleep_for(std::chrono::milliseconds(700));
+    notify(-1, kRequestMediaEject, "RequestMediaEjectNfy", O("RequestMediaEjectNfy", {{"navMediaType", E("NAV_MEDIA_TYPE_DVD")}}));
+    Disc src;
+    std::string error;
+    bool ok = src.open(source, error) && copy_map_to_hdd(src, std::filesystem::u8path(hdd_dir), g_dvd_info.number["VW"], true);
+    if (ok && load_map(hdd_dir, error)) {
+        g_nomap = false;
+        notify(-1, kStreetAddress, "StreetAddressChangedNfy", O("StreetAddressChangedNfy", {{"address", car_street_address()}}));
+        logf("install: finished; navigation runs from the hard disk, the DVD may be removed\n");
+    } else {
+        ok = false;
+        g_check.accepted = false;
+        logf("install: the first map failed: %s\n", error.empty() ? "the copy failed" : error.c_str());
+    }
+    { std::lock_guard<std::mutex> lock(g_media.m); g_media.progress = 100; g_media.hdd_ready = ok; g_media.copying = false; g_media.hdd_consistent = ok; }
+    media_info_changed("NAV_MEDIA_TYPE_HDD");   // CONSISTENT, then IN_USE_BY_NAVI: "Finished entering navigation files"
+    { std::lock_guard<std::mutex> lock(g_media.m); g_media.hdd_consistent = false; }
+    media_info_changed("NAV_MEDIA_TYPE_HDD");
+    media_info_changed("NAV_MEDIA_TYPE_DVD");   // CONSISTENT: a valid disc still in the drive
 }
 
 // Media > Install map from SD card -- the host's "installmap <folder>": the unit's checks, then the
@@ -993,7 +1066,6 @@ void announce(int32_t guidance_model, const nav::Route& r, int64_t k, double to_
            O("GuidanceSentenceChangedNfy", {{"guidanceSentences", A({guidance_sentence_value(text, k + 1, to_m, forced)})}}));
 }
 
-constexpr int32_t kStreetAddress = 37121, kMapMatchingPosition = 37122;
 constexpr int32_t kMapConfigurationChanged = 33685760;
 
 struct RouteObj {
@@ -1892,6 +1964,20 @@ struct Request {
 };
 using Handler = std::function<Value(const Request&)>;
 
+// The requests that read the map database: with no map at all they get the default answer (the
+// firmware doesn't offer them then: Navigation is greyed out). Everything else -- listeners, models,
+// languages, the media state, the car's position, the map view's settings, the POI database (it
+// checks itself) -- is answered as usual. Guidance, detours and the route lists need a route, which
+// can't be calculated without a map.
+bool needs_map(const std::string& name) {
+    static const std::set<std::string> kNames = {
+        "CreateLocationCoordinateWithEntryPointsReq", "CreateLocationCoordinateEnhancedReq", "SetLocationReq",
+        "GetListCountReq", "GetPossibleCharactersReq", "GetListOfPossibilitiesReq", "SetPlaceReq", "SetPlaceByValueReq",
+        "FinishInputReq", "CalculateRoutesFromToReq", "GetStreetListReq", "StartGuidanceReq", "CalculateDetourReq",
+        "BlockOnRouteReq", "SelectDetourReq", "AddTrafficInformationReq", "RemoveTrafficInformationReq"};
+    return kNames.count(name) != 0;
+}
+
 const std::map<std::string, Handler>& handlers() {
     static const std::map<std::string, Handler> h = {
         // the framework: registering for an aspect returns the new listener's id
@@ -1952,6 +2038,11 @@ const std::map<std::string, Handler>& handlers() {
              std::string type = r.fields.str_of("navMediaType");
              if (type == "NAV_MEDIA_TYPE_HDD" || type == "NAV_MEDIA_TYPE_DVD")
                  return O("GetMediaInfoRsp", {{"mediaInfo", media_info(type)}});
+             // no usable database (a refused disc, or no map at all): the medium "none" in the state
+             // that asks for the navigation DVD. The HMI ends its run-up ("Navigation is starting
+             // up...", NavMediaHandlerControlAdapter.onRunUp -> mediaInformationReceived) only when
+             // some medium reports a state other than NONE or CONSISTENT, so the unit's engine must
+             // report this without a disc as well.
              if (!g_check.accepted && type == "NAV_MEDIA_TYPE_NONE")
                  return O("GetMediaInfoRsp", {{"mediaInfo", O("NavMediaInfo", {{"navMediaType", E("NAV_MEDIA_TYPE_NONE")},
                                                                                 {"navMediaStateDB", E("NAV_MEDIA_STATE_DB_NONE_NAVI_DVD_INSERTED")}})}});
@@ -2023,19 +2114,7 @@ const std::map<std::string, Handler>& handlers() {
                                                               {"datasource", E("DS_REAL_SENSOR")}})}});
          }},
         // where the car is: country, city and street from the disc
-        {"GetStreetAddressReq",
-         [](const Request&) {
-             const Country* c = g_addr.country_at(g_car.lon, g_car.lat);
-             City city = g_addr.nearest_city(g_car.lon, g_car.lat);
-             std::string street = g_addr.road_name(g_addr.nearest_road(g_car.lon, g_car.lat, 0.01));
-             return O("GetStreetAddressRsp",
-                      {{"address", O("StreetAddressType", {{"country", S(c ? c->name : std::string())},
-                                                           {"city", S(city.name.substr(0, city.name.find(',')))},
-                                                           {"street", S(street)},
-                                                           {"iso2CountryCode", S(c ? c->iso2 : std::string())},
-                                                           {"positionProperty", E("POSITION_PROPERTY_URBAN")},
-                                                           {"datasource", E("DS_REAL_SENSOR")}})}});
-         }},
+        {"GetStreetAddressReq", [](const Request&) { return O("GetStreetAddressRsp", {{"address", car_street_address()}}); }},
 
         // a location at a coordinate (POIs, map points, a coordinate entered)
         {"CreateLocationCoordinateWithEntryPointsReq",
@@ -3178,6 +3257,7 @@ void serve_client(SOCKET c, const Service* svc, int conn) {
         std::string name = simple(req->name);
         Value answer;
         auto hd = handlers().find(name);
+        if (hd != handlers().end() && g_nomap && needs_map(name)) hd = handlers().end();   // no database
         if (hd != handlers().end()) {
             try {
                 answer = hd->second(Request{fields, handle, name, session});
@@ -3503,13 +3583,62 @@ int disc_check(int argc, char** argv) {
     return c.accepted ? 0 : 1;
 }
 
+std::string g_map_config;   // --map-config
+
+// Open a map (the hard disk's copy or a disc) and start everything that reads it: the unit's checks,
+// the extensions database, the background map, the map drawing, the disc's identity, then house
+// numbers and POIs in the background. At start-up, or once the first map has been copied to an
+// empty hard disk.
+bool load_map(const std::string& path, std::string& error) {
+    if (!g_disc.open(path, error) || !g_addr.load(g_disc, error) || !g_net.open(g_disc, g_addr, error)) return false;
+    std::string settings, firmware_lib;
+    { std::lock_guard<std::mutex> lock(g_media.m); settings = g_media.settings; firmware_lib = g_media.firmware_lib; }
+    if (!disc_check_wanted(settings)) {
+        g_check = DiscCheck();
+        g_check.accepted = true;
+        logf("disc check: off (Media > Check the map disc as the unit does)\n");
+    } else {
+        g_check = check_disc(g_disc, firmware_lib);
+        std::string rep = g_check.report();
+        size_t k = 0, e;
+        while ((e = rep.find('\n', k)) != std::string::npos) {
+            logf("disc check: %s\n", rep.substr(k, e - k).c_str());
+            k = e + 1;
+        }
+    }
+    if (!g_edb.open(g_disc, error)) logf("extensions database: %s\n", error.c_str());
+    bool fea = g_fea.open(g_disc);
+    logf("background map (eeuz.fea): %s, %d layers\n", fea ? "read" : "missing", static_cast<int>(g_fea.layers().size()));
+    g_map.start(&g_net, fea ? &g_fea : nullptr, g_map_config, [](const std::string& m) { logf("%s\n", m.c_str()); });
+    g_map.car(g_car.lat, g_car.lon, g_car.heading);
+    read_disc_info(g_disc, g_info);
+    const Country* here = g_addr.country_at(g_car.lon, g_car.lat);
+    logf("map %s: %s, %s, version %s (%s); %d countries; the car at %.5f, %.5f in %s\n", path.c_str(), g_info.area.c_str(),
+         g_info.supplier.c_str(), g_info.number["VW"].c_str(), g_info.part["VW"].c_str(),
+         static_cast<int>(g_addr.countries().size()), g_car.lat, g_car.lon, here ? here->name.c_str() : "?");
+    std::thread([] {
+        g_addr.load_house_numbers();
+        logf("house numbers loaded\n");
+        std::string err;
+        if (g_poi.load(g_disc, err)) {
+            logf("points of interest loaded: %zu\n", g_poi.lon().size());
+            g_map.pois(&g_poi);
+            g_edb.pois(&g_poi);
+        } else {
+            logf("points of interest: %s\n", err.c_str());
+        }
+    }).detach();
+    error.clear();
+    return true;
+}
+
 int main(int argc, char** argv) {
     if (argc > 1 && std::string(argv[1]) == "--check-disc") return disc_check(argc, argv);
     if (argc > 1 && std::string(argv[1]) == "--route") return route_check(argc, argv);
     if (argc > 1 && std::string(argv[1]) == "--edb") return edb_check(argc, argv);
     if (argc > 1 && std::string(argv[1]) == "--sql") return sql_check(argc, argv);
     if (argc < 4) {
-        fprintf(stderr, "usage: navserver <log file> <protocol table> <map disc folder or ISO> [lat lon] [--map-config <file>] "
+        fprintf(stderr, "usage: navserver <log file> <protocol table> <map disc folder or ISO, - for none> [lat lon] [--map-config <file>] "
                         "[--firmware-lib <folder>]\n       navserver --check-disc <map disc> [<firmware's lib/Arriba folder>]\n");
         return 2;
     }
@@ -3543,46 +3672,37 @@ int main(int argc, char** argv) {
                 : "hard disk: the map copied last session is now installed (%s)\n", hdd_dir.c_str());
     }
     bool hdd_installed = !hdd_dir.empty() && exists_path(hdd_dir + "/files.cfg") && exists_path(hdd_dir + "/navdb.id");
-    std::string open_path = hdd_installed ? hdd_dir : std::string(argv[3]);
-    if (hdd_installed) logf("running from the map on the hard disk: %s\n", open_path.c_str());
-    if (!g_disc.open(open_path, error) || !g_addr.load(g_disc, error) || !g_net.open(g_disc, g_addr, error)) {
-        logf("map disc: %s\n", error.c_str());
-        return 1;
-    }
-    if (!disc_check_wanted(settings)) {
-        g_check = DiscCheck();
-        g_check.accepted = true;
-        logf("disc check: off (Media > Check the map disc as the unit does)\n");
-    } else {
-        g_check = check_disc(g_disc, firmware_lib);
-        std::string rep = g_check.report();
-        size_t k = 0, e;
-        while ((e = rep.find('\n', k)) != std::string::npos) {
-            logf("disc check: %s\n", rep.substr(k, e - k).c_str());
-            k = e + 1;
-        }
-    }
-    if (pos.size() >= 2) {
-        g_car.lat = std::atof(pos[0].c_str());
-        g_car.lon = std::atof(pos[1].c_str());
-    }
-    if (!g_edb.open(g_disc, error)) logf("extensions database: %s\n", error.c_str());
-    bool fea = g_fea.open(g_disc);
-    logf("background map (eeuz.fea): %s, %d layers\n", fea ? "read" : "missing", static_cast<int>(g_fea.layers().size()));
-    g_map.start(&g_net, fea ? &g_fea : nullptr, map_config, [](const std::string& m) { logf("%s\n", m.c_str()); });
-    g_map.car(g_car.lat, g_car.lon, g_car.heading);
-    read_disc_info(g_disc, g_info);
+    const std::string disc_arg = argv[3];
+    const bool disc_in = !disc_arg.empty() && disc_arg != "-";   // a map disc in the drive at start-up
+    g_map_config = map_config;
     {
         std::lock_guard<std::mutex> lock(g_media.m);
         g_media.hdd_dir = hdd_dir;
         g_media.settings = settings;
         g_media.firmware_lib = firmware_lib;
     }
+    if (pos.size() >= 2) {
+        g_car.lat = std::atof(pos[0].c_str());
+        g_car.lon = std::atof(pos[1].c_str());
+    }
+    // the unit starts without any map too: no database, Navigation greyed out, "Please insert
+    // navigation DVD"; everything else works
+    std::string open_path = hdd_installed ? hdd_dir : disc_in ? disc_arg : std::string();
+    if (hdd_installed) logf("running from the map on the hard disk: %s\n", open_path.c_str());
+    if (open_path.empty()) {
+        g_nomap = true;
+        { std::lock_guard<std::mutex> lock(g_media.m); g_media.hdd_ready = false; }
+        logf("no map: the hard disk has none and the drive is empty; the firmware asks for the navigation DVD\n");
+    } else if (!load_map(open_path, error)) {
+        g_nomap = true;
+        { std::lock_guard<std::mutex> lock(g_media.m); g_media.hdd_ready = false; }
+        logf("no map: %s (%s); the firmware asks for the navigation DVD\n", error.c_str(), open_path.c_str());
+    }
     // no map on the hard disk yet: the map disc is in the drive and is copied there, if the unit
     // would use it
-    if (!hdd_dir.empty() && !hdd_installed && g_check.accepted) {
+    if (!g_nomap && !hdd_dir.empty() && !hdd_installed && g_check.accepted) {
         std::lock_guard<std::mutex> lock(g_media.m);
-        g_media.dvd_path = argv[3];
+        g_media.dvd_path = disc_arg;
         g_dvd_info = g_info;
         g_media.copying = true;
         g_media.hdd_ready = false;
@@ -3590,22 +3710,6 @@ int main(int argc, char** argv) {
         g_media.progress = 0;
         logf("install: a new map DVD -> it will be copied to the hard disk (%s)\n", hdd_dir.c_str());
     }
-    const Country* here = g_addr.country_at(g_car.lon, g_car.lat);
-    logf("map %s: %s, %s, version %s (%s); %d countries; the car at %.5f, %.5f in %s\n", open_path.c_str(), g_info.area.c_str(),
-         g_info.supplier.c_str(), g_info.number["VW"].c_str(), g_info.part["VW"].c_str(),
-         static_cast<int>(g_addr.countries().size()), g_car.lat, g_car.lon, here ? here->name.c_str() : "?");
-    std::thread([] {
-        g_addr.load_house_numbers();
-        logf("house numbers loaded\n");
-        std::string error;
-        if (g_poi.load(g_disc, error)) {
-            logf("points of interest loaded: %zu\n", g_poi.lon().size());
-            g_map.pois(&g_poi);
-            g_edb.pois(&g_poi);
-        } else {
-            logf("points of interest: %s\n", error.c_str());
-        }
-    }).detach();
     WSADATA wsa;
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return 1;
     std::vector<std::thread> threads;
