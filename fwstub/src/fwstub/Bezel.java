@@ -9,45 +9,86 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 
 /**
- * The unit's front: a photo of the RNS-510 bezel (fwstub/bezel_photo.png in the jar) in
- * the screen window's owner frame, with the firmware's 800x480 screen window kept in the
- * photo's glass. The photo's buttons send the unit's hard-key events and its knobs the
- * rotary events (click: press; mouse wheel: turn).
+ * The unit's front: a photo of the unit's bezel in the screen window's owner frame, with the
+ * firmware's 800x480 screen window kept in the photo's glass. The photo's buttons send the
+ * unit's hard-key events and its knobs the rotary events (click: press; mouse wheel: turn).
+ * Two photos (in the jar): the RNS 510's, and the RNS 810's (the Phaeton's unit; chosen when
+ * the firmware is one, see HostMenu.rns810).
  *
- * All boxes are in the photo's own pixels (1535 x 819). The photo is scaled so its glass
- * is exactly the unit's 800x480 screen: the glass in the photo is wider (965 x 530, 1.82 : 1
- * against the screen's 1.67 : 1), so it is scaled less across than down. The screen stays
- * pixel for pixel, and fills the glass.
+ * All boxes are in the photo's own pixels. The photo is scaled so its glass is exactly the
+ * unit's 800x480 screen: the RNS 510 photo's glass is wider (965 x 530, 1.82 : 1 against the
+ * screen's 1.67 : 1), so it is scaled less across than down. The screen stays pixel for
+ * pixel, and fills the glass.
  */
 final class Bezel {
     private Bezel() {}
 
-    static final int PHOTO_W = 1535, PHOTO_H = 819;
-    static final Rectangle GLASS = box(290, 182, 1255, 712);
     static final int SCREEN_W = 800, SCREEN_H = 480;
 
-    /** Buttons: box -> the key name in the firmware's HK_<name>_Pressed events. */
-    static final Map<Rectangle, String> KEYS = new LinkedHashMap<>();
-    static {
-        KEYS.put(box(65, 158, 210, 250), "Radio");
-        KEYS.put(box(65, 250, 210, 345), "Media");
-        KEYS.put(box(65, 345, 210, 440), "Phone");
-        KEYS.put(box(65, 440, 210, 535), "Tone");
-        KEYS.put(box(1335, 158, 1458, 250), "Map");
-        KEYS.put(box(1335, 250, 1458, 345), "Navi");
-        KEYS.put(box(1335, 345, 1458, 440), "Traffic");
-        KEYS.put(box(1335, 440, 1458, 535), "Setup");
-        KEYS.put(box(90, 58, 193, 110), "Prev");
-        KEYS.put(box(200, 58, 302, 110), "Next");
-        KEYS.put(box(1237, 57, 1340, 110), "Eject");
+    /** One unit's photo: its size, glass, buttons (box -> the key name in the firmware's
+     *  HK_<name>_Pressed events) and knobs (left: volume, press on / off; right: the menu /
+     *  zoom knob). */
+    static final class Layout {
+        final String title, photo;
+        final int w, h;
+        final Rectangle glass, leftKnob, rightKnob;
+        final Map<Rectangle, String> keys = new LinkedHashMap<>();
+
+        Layout(String title, String photo, int w, int h, Rectangle glass, Rectangle leftKnob, Rectangle rightKnob) {
+            this.title = title;
+            this.photo = photo;
+            this.w = w;
+            this.h = h;
+            this.glass = glass;
+            this.leftKnob = leftKnob;
+            this.rightKnob = rightKnob;
+        }
+
+        Layout key(Rectangle box, String name) { keys.put(box, name); return this; }
     }
-    static final Rectangle LEFT_KNOB = box(38, 580, 210, 755);     // volume; press: on / off
-    static final Rectangle RIGHT_KNOB = box(1322, 590, 1495, 760);  // the menu / zoom knob
+
+    static final Layout RNS510 = new Layout("RNS 510", "/fwstub/bezel_photo.png", 1535, 819,
+            box(290, 182, 1255, 712), box(38, 580, 210, 755), box(1322, 590, 1495, 760))
+        .key(box(65, 158, 210, 250), "Radio")
+        .key(box(65, 250, 210, 345), "Media")
+        .key(box(65, 345, 210, 440), "Phone")
+        .key(box(65, 440, 210, 535), "Tone")
+        .key(box(1335, 158, 1458, 250), "Map")
+        .key(box(1335, 250, 1458, 345), "Navi")
+        .key(box(1335, 345, 1458, 440), "Traffic")
+        .key(box(1335, 440, 1458, 535), "Setup")
+        .key(box(90, 58, 193, 110), "Prev")
+        .key(box(200, 58, 302, 110), "Next")
+        .key(box(1237, 57, 1340, 110), "Eject");
+
+    // the RNS 810 photo: its glass 1086 x 650 (1.67 : 1, the screen's own shape)
+    static final Layout RNS810 = new Layout("RNS 810", "/fwstub/bezel_photo_rns810.jpg", 1710, 910,
+            box(309, 160, 1395, 810), box(80, 690, 218, 830), box(1490, 690, 1630, 830))
+        .key(box(22, 192, 208, 295), "Radio")
+        .key(box(28, 298, 208, 402), "Media")
+        .key(box(35, 405, 208, 510), "Phone")
+        .key(box(42, 512, 208, 615), "Tone")
+        .key(box(1498, 185, 1680, 295), "Map")
+        .key(box(1498, 298, 1678, 402), "Navi")
+        .key(box(1498, 405, 1672, 510), "Traffic")
+        .key(box(1498, 512, 1668, 618), "Setup")
+        .key(box(255, 40, 342, 82), "Prev")
+        .key(box(350, 40, 434, 82), "Next")
+        .key(box(1268, 36, 1356, 82), "Eject");
+
     static final long LONG_MS = 1500, ULTRA_LONG_MS = 5000;        // hold times for Long / UltraLong
 
     static Rectangle box(int x0, int y0, int x1, int y1) { return new Rectangle(x0, y0, x1 - x0, y1 - y0); }
 
-    static double scaleX = (double) SCREEN_W / GLASS.width, scaleY = (double) SCREEN_H / GLASS.height;
+    static volatile Layout unit = RNS510;
+    static volatile double scaleX, scaleY;
+    static { use(RNS510); }
+
+    static void use(Layout l) {
+        unit = l;
+        scaleX = (double) SCREEN_W / l.glass.width;
+        scaleY = (double) SCREEN_H / l.glass.height;
+    }
     static volatile Component front;   // the photo, once shown
     static volatile Window screen;     // the firmware's screen window, once the bezel is built
 
@@ -79,8 +120,9 @@ final class Bezel {
                 if (screen == null) Host.sleep(500);
             }
             if (screen == null) { Agent.note("host: bezel", "no screen window"); return; }
+            use(HostMenu.rns810() ? RNS810 : RNS510);
             BufferedImage photo;
-            try (java.io.InputStream in = Bezel.class.getResourceAsStream("/fwstub/bezel_photo.png")) {
+            try (java.io.InputStream in = Bezel.class.getResourceAsStream(unit.photo)) {
                 photo = in == null ? null : javax.imageio.ImageIO.read(in);
             } catch (Exception e) {
                 photo = null;
@@ -98,12 +140,12 @@ final class Bezel {
         // the screen window's owner frame (the firmware's own, never shown) holds the photo:
         // owned windows stay above their owner and move to the front with it
         Frame frame = screen.getOwner() instanceof Frame ? (Frame) screen.getOwner() : new Frame();
-        int w = (int) Math.round(PHOTO_W * scaleX), h = (int) Math.round(PHOTO_H * scaleY);
+        int w = (int) Math.round(unit.w * scaleX), h = (int) Math.round(unit.h * scaleY);
         Image scaled = photo.getScaledInstance(w, h, Image.SCALE_SMOOTH);
         Canvas front = new Canvas() {
             @Override public void paint(Graphics g) {
                 g.drawImage(scaled, 0, 0, this);
-                Rectangle s = toView(GLASS);
+                Rectangle s = toView(unit.glass);
                 g.setColor(Color.BLACK);
                 g.fillRect(s.x, s.y, s.width, s.height);
             }
@@ -117,7 +159,7 @@ final class Bezel {
         front.addMouseListener(input);
         front.addMouseMotionListener(input);
         front.addMouseWheelListener(input);
-        frame.setTitle("RNS 510");
+        frame.setTitle(unit.title);
         frame.setMenuBar(HostMenu.create());     // the coding and the car's settings
         frame.setResizable(false);
         frame.setLayout(new BorderLayout());
@@ -132,7 +174,7 @@ final class Bezel {
         Runnable place = () -> {
             if (!front.isShowing()) return;
             Point o = front.getLocationOnScreen();
-            Rectangle g = toView(GLASS);
+            Rectangle g = toView(unit.glass);
             Point at = new Point(o.x + g.x + (g.width - SCREEN_W) / 2, o.y + g.y + (g.height - SCREEN_H) / 2);
             if (!screen.getLocation().equals(at)) screen.setLocation(at);
         };
@@ -168,7 +210,7 @@ final class Bezel {
         }
 
         static String keyAt(Point p) {
-            for (Map.Entry<Rectangle, String> k : KEYS.entrySet())
+            for (Map.Entry<Rectangle, String> k : unit.keys.entrySet())
                 if (k.getKey().contains(p)) return k.getValue();
             return null;
         }
@@ -208,8 +250,8 @@ final class Bezel {
             if (e.getButton() != MouseEvent.BUTTON1) return;
             if (toScreen(e)) return;
             Point p = photo(e);
-            if (LEFT_KNOB.contains(p)) { Host.rotary(false, "Volume_Enter", 1); return; }
-            if (RIGHT_KNOB.contains(p)) { Host.rotary(true, "DDS_Enter", 1); return; }
+            if (unit.leftKnob.contains(p)) { Host.rotary(false, "Volume_Enter", 1); return; }
+            if (unit.rightKnob.contains(p)) { Host.rotary(true, "DDS_Enter", 1); return; }
             String k = keyAt(p);
             if (k == null) return;
             held = k;
@@ -236,13 +278,13 @@ final class Bezel {
             Point p = photo(e);
             int n = e.getWheelRotation();   // < 0: wheel up, turned clockwise
             if (n == 0) return;
-            if (LEFT_KNOB.contains(p)) Host.rotary(false, n < 0 ? "Volume_Right" : "Volume_Left", Math.abs(n));
-            else if (RIGHT_KNOB.contains(p)) Host.rotary(true, n < 0 ? "DDS_Right" : "DDS_Left", Math.abs(n));
+            if (unit.leftKnob.contains(p)) Host.rotary(false, n < 0 ? "Volume_Right" : "Volume_Left", Math.abs(n));
+            else if (unit.rightKnob.contains(p)) Host.rotary(true, n < 0 ? "DDS_Right" : "DDS_Left", Math.abs(n));
         }
 
         @Override public void mouseMoved(MouseEvent e) {
             Point p = photo(e);
-            boolean hot = keyAt(p) != null || LEFT_KNOB.contains(p) || RIGHT_KNOB.contains(p);
+            boolean hot = keyAt(p) != null || unit.leftKnob.contains(p) || unit.rightKnob.contains(p);
             front.setCursor(Cursor.getPredefinedCursor(hot ? Cursor.HAND_CURSOR : Cursor.DEFAULT_CURSOR));
         }
     }

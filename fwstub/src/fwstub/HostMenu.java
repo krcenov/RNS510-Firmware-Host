@@ -68,7 +68,12 @@ final class HostMenu {
      * to HighLine, and their screens drew "not drawn!" boxes.
      */
     static String defaultSkin() {
-        return !hasSkin("HighLine") && hasSkin("Phaeton") ? "phaeton" : null;
+        return rns810() ? "phaeton" : null;
+    }
+
+    /** An RNS 810 firmware (the Phaeton's unit): its images carry the Phaeton skin and no other. */
+    static boolean rns810() {
+        return !hasSkin("HighLine") && hasSkin("Phaeton");
     }
 
     /** The languages the firmware carries texts for (resources/VWModelTarget/<LCID>.bin,
