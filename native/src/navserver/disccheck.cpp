@@ -46,6 +46,8 @@ namespace nav {
 
 namespace {
 
+uint32_t le32(const uint8_t* p) { return p[0] | (p[1] << 8) | (p[2] << 16) | (uint32_t(p[3]) << 24); }
+
 std::string text_of(const Bytes& b) { return std::string(reinterpret_cast<const char*>(b.data), b.size); }
 
 // The file's lines as fgets(250) gives them: each with its '\n' (the last maybe without).
@@ -486,6 +488,36 @@ DiscCheck check_disc(Disc& disc, const std::string& firmware_lib) {
                 add(DiscCheck::kWarn, "File headers", "compressed files name " + all + " (not refused: the unit accepted a disc like this)");
             }
         }
+    }
+
+    // --- the compressed ("zip") files' headers ------------------------------------------------
+    // The library (flatcompressedfile.cpp) refuses a header whose biggestBlockSize, the largest
+    // compressed block (u32 at 12, after "zip", the version byte, the block size and the original
+    // size), is 0: "ZipFileheader of file N contains invalid data", the file doesn't open,
+    // db_init fails and the disc is dropped at run level 6 (a community disc on a real unit).
+    {
+        std::string bad, small;
+        int checked = 0;
+        for (auto& f : files) {
+            Bytes h = disc.file(f.second);
+            if (!h || h.size < 16 || std::memcmp(h.data, "zip", 3) != 0) continue;
+            ++checked;
+            uint32_t block = static_cast<uint32_t>(le32(h.data + 4)), total = static_cast<uint32_t>(le32(h.data + 8));
+            uint32_t biggest = static_cast<uint32_t>(le32(h.data + 12));
+            uint64_t n = block ? (uint64_t(total) + block - 1) / block : 0;
+            uint32_t largest = 0;
+            if (16 + 4 * (n + 1) <= h.size)
+                for (uint64_t i = 0; i < n; ++i)
+                    largest = std::max<uint32_t>(largest, static_cast<uint32_t>(le32(h.data + 16 + 4 * (i + 1)) - le32(h.data + 16 + 4 * i)));
+            if (biggest == 0) bad += (bad.empty() ? "" : ", ") + fmt("%s (file %d)", f.second.c_str(), f.first);
+            else if (biggest < largest) small += (small.empty() ? "" : ", ") + fmt("%s (%u, largest block %u)", f.second.c_str(), biggest, largest);
+        }
+        if (!bad.empty())
+            add(DiscCheck::kFail, "Compressed files", "biggestBlockSize 0 in " + bad + " (\"ZipFileheader ... contains invalid data\", db_init fails)");
+        if (!small.empty())
+            add(DiscCheck::kFail, "Compressed files", "biggestBlockSize below the largest block in " + small);
+        if (bad.empty() && small.empty() && checked)
+            add(DiscCheck::kPass, "Compressed files", fmt("all %d headers give their largest block", checked));
     }
 
     // --- the rest, for comparison -------------------------------------------------------------
