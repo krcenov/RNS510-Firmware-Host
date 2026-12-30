@@ -27,6 +27,7 @@ public class Host implements Function<Object[], Object> {
             waitForStartup();
             startupOver = true;
             Agent.note("host: start sequence over", "sending suspend, run-up and power modes");
+            HostMenu.languageBeforeRunUp();           // the unit's language, read by its Language application at run-up
             PWR.add(0);                               // from suspend ...
             sleep(3000);
             PWR.add(2);                               // ... to run-up (full power: the devices go to D0)

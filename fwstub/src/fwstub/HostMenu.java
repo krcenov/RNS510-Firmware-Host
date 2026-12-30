@@ -55,13 +55,22 @@ final class HostMenu {
     };
 
     /** The languages the firmware carries texts for (resources/VWModelTarget/<LCID>.bin,
-     *  LabelManager's code -> LCID table): menu label, code. Unset, the firmware uses German. */
+     *  LabelManager's code -> LCID table): menu label, code. The host's default is English (the
+     *  firmware's own, with nothing set, is German). */
     static final String[][] LANGUAGES = {
         {"Deutsch", "de"}, {"English", "en-gb"}, {"Fran\u00e7ais", "fr"}, {"Italiano", "it"},
         {"Espa\u00f1ol", "es"}, {"Portugu\u00eas", "pt"}, {"Nederlands", "nl"}, {"Svenska", "sv"},
         {"Norsk", "no"}, {"Polski", "pl"}, {"\u010ce\u0161tina", "cs"}, {"T\u00fcrk\u00e7e", "tr"},
         {"\u0420\u0443\u0441\u0441\u043a\u0438\u0439", "ru"},
     };
+
+    /** The menu's codes as locales (the navigation's mapping, ConfigurationServiceControlAdapter). */
+    static final java.util.Map<String, String> LOCALES = java.util.Map.ofEntries(
+        java.util.Map.entry("de", "de_DE"), java.util.Map.entry("en-gb", "en_GB"), java.util.Map.entry("fr", "fr_FR"),
+        java.util.Map.entry("it", "it_IT"), java.util.Map.entry("es", "es_ES"), java.util.Map.entry("pt", "pt_PT"),
+        java.util.Map.entry("nl", "nl_NL"), java.util.Map.entry("sv", "en_GB"), java.util.Map.entry("no", "no_NO"),
+        java.util.Map.entry("pl", "pl_PL"), java.util.Map.entry("cs", "cs_CZ"), java.util.Map.entry("tr", "tr_TR"),
+        java.util.Map.entry("ru", "ru_RU"));
 
     /** Registry changes go out on one thread of their own: the firmware's listeners run in the
      *  calling thread and may reach the menu manager (not the AWT thread, which shows the menu). */
@@ -75,6 +84,7 @@ final class HostMenu {
         SETTINGS.setProperty("daynight", "Day");
         SETTINGS.setProperty("distance", "km");
         SETTINGS.setProperty("temperature", "C");
+        SETTINGS.setProperty("language", "en-gb");   // English unless the menu chose another (the firmware's own default is German)
         if (Files.exists(FILE)) {
             try (InputStream in = Files.newInputStream(FILE)) {
                 SETTINGS.load(in);
@@ -102,8 +112,7 @@ final class HostMenu {
         applyString("system/settings", "TemperatureUnit", SETTINGS.getProperty("temperature"));
         String speedSetting = SETTINGS.getProperty("speed");
         Car.setSpeed(speedSetting != null ? Integer.parseInt(speedSetting) : 0);   // and the drive's speed followed
-        String language = SETTINGS.getProperty("language");
-        if (language != null) applyLanguage(language);
+        applyLanguage(SETTINGS.getProperty("language"));
         String sd = SETTINGS.getProperty("sd");
         if (sd != null && new java.io.File(sd).isDirectory()) Media.insertSd(sd);
         String disc = SETTINGS.getProperty("disc");
@@ -115,6 +124,7 @@ final class HostMenu {
      *  label table loaded again and the screen repainted, for a change while running (the
      *  registry listener of ResourceRepository handles day / night and skins, not the language). */
     static void applyLanguage(String code) {
+        languageBeforeRunUp();   // the registry keys, saved (the run-up's registry reload drops earlier writes)
         applyString("/system/settings", "Language", code);
         try {
             Class<?> rr = Class.forName("vdo.uis.rsm.ResourceRepository", true, Host.firmware);
@@ -127,6 +137,40 @@ final class HostMenu {
         } catch (Throwable t) {
             Throwable c = t instanceof java.lang.reflect.InvocationTargetException ? t.getCause() : t;
             Agent.note("host: language " + code, "failed: " + c);
+        }
+    }
+
+    /**
+     * The language into the system registry before run-up, and saved: the Language application
+     * (vdo.rns.app.lang) reads /system/settings Language at its run-up and gives it to the rest,
+     * the navigation (its texts and voice) among them; written later (applyAll) only the HMI's
+     * labels would follow, and unsaved it was gone at the next start.
+     */
+    static void languageBeforeRunUp() {
+        String code = SETTINGS.getProperty("language", "en-gb");
+        try {
+            Class<?> reg = Class.forName("vdo.uis.avt.RegistryHandler", true, Host.firmware);
+            Class<?> rn = Class.forName("vdo.bsl.svc.reg.RegistryNode", true, Host.firmware);
+            Object node = reg.getMethod("getRegistryNode", String.class).invoke(null, "/system/settings");
+            if (node == null) { Agent.note("host: language", "no /system/settings"); return; }
+            Object now = rn.getMethod("getString", String.class, String.class).invoke(node, "Language", null);
+            if (!code.equals(now)) {
+                rn.getMethod("putString", String.class, String.class).invoke(node, "Language", code);
+                rn.getMethod("flush").invoke(node);
+            }
+            // ... and the resource system's default locale (/cmn language; vdo.mex ResImpl), which
+            // the navigation's settings take its language from
+            Object cmn = reg.getMethod("getRegistryNode", String.class).invoke(null, "/cmn");
+            String locale = LOCALES.getOrDefault(code, "en_GB");
+            Object was = cmn == null ? null : rn.getMethod("getString", String.class, String.class).invoke(cmn, "language", null);
+            if (cmn != null && !locale.equals(was)) {
+                rn.getMethod("putString", String.class, String.class).invoke(cmn, "language", locale);
+                rn.getMethod("flush").invoke(cmn);
+            }
+            Agent.note("host: language", code + " / " + locale + (code.equals(now) && locale.equals(was) ? "" : " (written, was " + now + " / " + was + ")"));
+        } catch (Throwable t) {
+            Throwable c = t instanceof java.lang.reflect.InvocationTargetException ? t.getCause() : t;
+            Agent.note("host: language", "failed: " + c);
         }
     }
 
