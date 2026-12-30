@@ -7,8 +7,11 @@
 //    navigation disc only if "Volume:" names CD_<n> with n > 0; a "Version:" line that reads
 //    as %d.%d.%1d%1d%1d with a first number of 499 or less takes that back. Otherwise the
 //    engine says "TestDVD: no navi DVD!", the disc's version is -1 and the HMI asks for the
-//    navigation DVD. The customer code (Customer: divided by (~n >> 8), 97 meaning 1) is only
-//    logged: IsValidCustomer's answer is used nowhere.
+//    navigation DVD. Then IsValidCustomer (0xF74012F0 in 5238) wants customer code 1: the
+//    Customer: line divided by (~n >> 8) giving 97. Any other code, or none (no Customer: line,
+//    one read before a valid Volume: line, or the old format, which has none), logs "invalid
+//    customer" and resets the disc's record (0xF74011DC): version -1, and TestAndUseDVD says
+//    "invalid MediaVersion". So that refuses the disc too.
 // 2. dbaLib (navicore/common/dbalib) picks the database library: from dbal/versions.cfg the
 //    entry whose major version is the firmware's own (lib/Arriba/dbal_Vxxx_yyy.out); the
 //    disc's dbal/Vxxx_yyy/dbal.out when its minor is at least the firmware's, else the
@@ -19,8 +22,15 @@
 //    (idb_comp_lib_version, "5.0.3" in every library seen); else db_init fails, the engine
 //    can't reach run level 6 (full database) and the disc isn't used either.
 //
-// The rest (DBINFO.TXT, zone.cfg, the files named in files.cfg, the other files' headers)
-// the engine reads without refusing a disc for it; they are reported for comparison.
+// 4. Not decoded, taken from the units: the database name at 0x30 of every map file with a
+//    plain "SIEMENS" header must be the abc file's. A community disc whose eeu.mod had another
+//    name than its other files was refused by the unit ("Please insert navigation DVD.") and
+//    accepted with all of them the same; it passes steps 1-3 either way, so the refusal comes
+//    later, while the engine brings up the full database (run level 6). The compressed files
+//    ("(*$SIEMENS&^)" headers) differed on the accepted disc too, so they are only reported.
+//
+// The rest (DBINFO.TXT, zone.cfg, the files named in files.cfg) the engine reads without
+// refusing a disc for it; they are reported for comparison.
 #include "navserver/disccheck.h"
 
 #include <cctype>
@@ -306,17 +316,21 @@ DiscCheck check_disc(Disc& disc, const std::string& firmware_lib) {
         else
             add(DiscCheck::kInfo, "Version", "none that reads as a.b.cde (not checked then)");
         if (vol_ok) r.volume = t.volume;
-        if (t.old_format) {
-            add(DiscCheck::kInfo, "Customer", "not in the old format");
+        const char* refused = " (\"invalid customer\", then \"TestAndUseDVD: invalid MediaVersion\")";
+        if (!vol_ok) {
+            add(DiscCheck::kInfo, "Customer", "not checked (the disc isn't valid by its Volume line)");
+        } else if (t.old_format) {
+            add(DiscCheck::kFail, "Customer", std::string("none in the old format: customer code 0, not 1") + refused);
         } else if (!t.customer_seen) {
-            add(DiscCheck::kWarn, "Customer", "no \"Customer:\" line (logged as an invalid customer, not refused)");
+            add(DiscCheck::kFail, "Customer", std::string("no \"Customer:\" line: customer code 0, not 1") + refused);
         } else if (t.customer_skipped && t.customer_code < 0) {
-            add(DiscCheck::kInfo, "Customer", "not read (the disc wasn't valid by that line)");
+            add(DiscCheck::kFail, "Customer", std::string("the line comes before a valid Volume line, so it isn't read: customer code 0") + refused);
         } else if (t.customer_code == 1) {
             add(DiscCheck::kPass, "Customer", fmt("%lu / (~%d >> 8) = %lu", t.customer_raw, t.volume, t.customer));
         } else {
-            add(DiscCheck::kWarn, "Customer",
-                fmt("%lu / (~%d >> 8) = %lu, not 97: \"invalid customer\" in the log (not refused)", t.customer_raw, t.volume, t.customer));
+            add(DiscCheck::kFail, "Customer",
+                fmt("%lu / (~%d >> 8) = %lu, not 97: customer code %d, not 1", t.customer_raw, t.volume, t.customer,
+                    t.customer_code < 0 ? 0 : t.customer_code) + refused);
         }
         add(DiscCheck::kInfo, "Supplier", t.supplier.empty() ? "-" : t.supplier);
         add(DiscCheck::kInfo, "Area", t.area.empty() ? "-" : t.area);
@@ -443,20 +457,33 @@ DiscCheck check_disc(Disc& disc, const std::string& firmware_lib) {
             else
                 add(DiscCheck::kPass, "Database version", fmt("%s (%s)", comp.c_str(), files[17].c_str()));
             add(DiscCheck::kInfo, "Database name", name);
-            // the other files' headers, for comparison
-            std::set<std::string> names, comps;
+            // the other files' headers: the plain ones must carry the abc's name (step 4 above),
+            // the compressed ones are only reported
+            std::string odd;
+            std::set<std::string> zipped;
+            int plain = 0;
             for (auto& f : files) {
                 Bytes h = disc.file(f.second);
                 if (!h || h.size < 0x50) continue;
                 std::string magic(reinterpret_cast<const char*>(h.data), 16);
-                if (magic.compare(0, 7, "SIEMENS") != 0 && magic.compare(0, 13, "(*$SIEMENS&^)") != 0) continue;
                 std::string n = field16(h, 0x30);
-                if (n.compare(0, 3, name.substr(0, 3)) == 0) names.insert(n);   // the feature file has other fields there
+                if (magic.compare(0, 13, "(*$SIEMENS&^)") == 0) {
+                    if (n.compare(0, 3, name.substr(0, 3)) == 0 && n != name) zipped.insert(n);   // the feature file has other fields there
+                } else if (magic.compare(0, 7, "SIEMENS") == 0) {
+                    ++plain;
+                    if (n != name) odd += (odd.empty() ? "" : ", ") + f.second + " " + n;
+                }
             }
-            if (names.size() > 1) {
+            if (!odd.empty())
+                add(DiscCheck::kFail, "File headers",
+                    "not the abc file's database name " + name + ": " + odd +
+                    " (the unit refused a disc like this; inferred from the units, not decoded)");
+            else if (plain)
+                add(DiscCheck::kPass, "File headers", fmt("all %d plain headers name %s", plain, name.c_str()));
+            if (!zipped.empty()) {
                 std::string all;
-                for (auto& n : names) all += (all.empty() ? "" : ", ") + n;
-                add(DiscCheck::kWarn, "File headers", "the database names differ: " + all);
+                for (auto& n : zipped) all += (all.empty() ? "" : ", ") + n;
+                add(DiscCheck::kWarn, "File headers", "compressed files name " + all + " (not refused: the unit accepted a disc like this)");
             }
         }
     }
