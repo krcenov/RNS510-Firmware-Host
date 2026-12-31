@@ -163,6 +163,23 @@ int64_t NameList::find(const std::string& upper_name) const {
     return -1;
 }
 
+// A FLAT_COMPRESSED ("zip") file inflated, without its 94-byte header; empty when it isn't one.
+std::vector<uint8_t> inflate_flat(Bytes z) {
+    std::vector<uint8_t> out;
+    if (!z || z.size < 20 || std::memcmp(z.data, "zip", 3) != 0) return out;
+    uint32_t block = static_cast<uint32_t>(le32(z.data + 4)), total = static_cast<uint32_t>(le32(z.data + 8));
+    if (!block || total < kHeader) return out;
+    int64_t n = (static_cast<int64_t>(total) + block - 1) / block;
+    if (16 + 4 * (n + 1) > static_cast<int64_t>(z.size)) return out;
+    std::vector<uint32_t> offs(static_cast<size_t>(n + 1));
+    std::memcpy(offs.data(), z.data + 16, offs.size() * 4);
+    std::vector<uint8_t> plain(total);
+    unsigned threads = std::max(1u, std::thread::hardware_concurrency());
+    if (rc_inflate_blocks(z.data, offs.data(), 0, n, block, total, plain.data(), static_cast<int32_t>(threads)) != total) return out;
+    out.assign(plain.begin() + kHeader, plain.end());
+    return out;
+}
+
 // --- loading -----------------------------------------------------------------------------------
 
 bool AddressData::load(Disc& disc, std::string& error) {
@@ -204,10 +221,46 @@ bool AddressData::load(Disc& disc, std::string& error) {
     }
     cty_names_ = rc_fixed_names(body, n_cty_, kCtyRec, kCtyNameOff, kCtyNameSize, 1);
 
-    // tag -> country (the viewer's build_country_tag_map): each tag's median
+    // the search trees: then a city's country is its eeu.cal record's catalog id, and a country's
+    // catalog id its rank among the disc's ISO alpha-3 codes (0 is Europe)
+    Bytes cal = disc.file("db/eeu.cal");
+    if (cal && cal.size > static_cast<size_t>(kHeader)) {
+        cl_ = inflate_flat(disc.file("db/eeuz.cl"));
+        ct_ = inflate_flat(disc.file("db/eeuz.ct"));
+        rt_ = inflate_flat(disc.file("db/eeuz.rt"));
+        rl_ = inflate_flat(disc.file("db/eeuz.rl"));
+        prl_ = inflate_flat(disc.file("db/eeuz.prl"));
+        trees_ = !cl_.empty() && !ct_.empty() && !rt_.empty() && !rl_.empty() && !prl_.empty();
+    }
+    if (trees_) {
+        int64_t n_cal = (static_cast<int64_t>(cal.size) - kHeader) / 48;
+        std::vector<uint16_t> cal_id(static_cast<size_t>(n_cal));
+        for (int64_t i = 0; i < n_cal; ++i) {
+            const uint8_t* r = cal.data + kHeader + i * 48;
+            uint16_t id = static_cast<uint16_t>(r[0] | (r[1] << 8));
+            cal_id[static_cast<size_t>(i)] = id;
+            if (cal_tree_.size() <= id) cal_tree_.resize(id + 1u, UINT32_MAX);
+            if (cal_tree_[id] == UINT32_MAX) cal_tree_[id] = static_cast<uint32_t>(le32(r + 40));
+        }
+        cty_cl_.resize(static_cast<size_t>(n_cty_));
+        for (int64_t i = 0; i < n_cty_; ++i) {
+            uint16_t c = cty_tag_[static_cast<size_t>(i)];
+            cty_tag_[static_cast<size_t>(i)] = c < cal_id.size() ? cal_id[c] : 0xFFFF;
+            cty_cl_[static_cast<size_t>(i)] = static_cast<uint32_t>(le32(body + i * kCtyRec + 59));
+        }
+        std::vector<std::string> iso3;
+        for (const auto& c : countries_) iso3.push_back(c.iso3);
+        std::sort(iso3.begin(), iso3.end());
+        iso3.erase(std::unique(iso3.begin(), iso3.end()), iso3.end());
+        for (auto& c : countries_) c.tag = static_cast<int>(std::lower_bound(iso3.begin(), iso3.end(), c.iso3) - iso3.begin()) + 1;
+    }
+
+    // tag -> country (the viewer's build_country_tag_map, for discs without the search
+    // trees): each tag's median
     // representative point and script against the countries' reference points
     std::map<int, std::vector<int64_t>> by_tag;
-    for (int64_t i = 0; i < n_cty_; ++i) by_tag[cty_tag_[static_cast<size_t>(i)]].push_back(i);
+    if (!trees_)
+        for (int64_t i = 0; i < n_cty_; ++i) by_tag[cty_tag_[static_cast<size_t>(i)]].push_back(i);
     struct Stat { double x, y, cyr; };
     std::map<int, Stat> stats;
     for (auto& kv : by_tag) {
@@ -277,7 +330,8 @@ bool AddressData::load(Disc& disc, std::string& error) {
         tag_country[p.tag] = static_cast<int>(p.c);
         used[p.c] = true;
     }
-    for (auto& kv : tag_country) countries_[static_cast<size_t>(kv.second)].tag = kv.first;
+    if (!trees_)
+        for (auto& kv : tag_country) countries_[static_cast<size_t>(kv.second)].tag = kv.first;
 
     // roads: every record's coordinates
     n_rd_ = (static_cast<int64_t>(rd_.size) - kHeader) / kRdRec;
@@ -333,13 +387,39 @@ const Country* AddressData::country_at(double lon, double lat) const {
     return nullptr;
 }
 
+// A search tree's list range (its 12-byte header: first and last entry).
+bool AddressData::tree_range(const std::vector<uint8_t>& tree, uint32_t off, uint32_t& first, uint32_t& last) const {
+    if (static_cast<uint64_t>(off) + 12 > tree.size()) return false;
+    first = static_cast<uint32_t>(le32(tree.data() + off));
+    last = static_cast<uint32_t>(le32(tree.data() + off + 4));
+    return last >= first;
+}
+
+// A street list entry's name in eeuz.prl.
+std::string AddressData::prl_name(uint32_t e) const {
+    if (12ull * e + 12 > rl_.size()) return std::string();
+    uint32_t o = static_cast<uint32_t>(le32(rl_.data() + 12ull * e + 7));
+    if (o >= prl_.size()) return std::string();
+    const char* s = reinterpret_cast<const char*>(prl_.data() + o);
+    return std::string(s, strnlen(s, prl_.size() - o));
+}
+
 const NameList& AddressData::city_names(const Country& c) {
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = city_names_.find(c.tag);
     if (it != city_names_.end()) return *it->second;
     std::vector<std::string> parts;
-    for (int64_t i = 0; i < n_cty_; ++i)
-        if (cty_tag_[static_cast<size_t>(i)] == c.tag) parts.push_back(place_part(blob_item(cty_names_, i)));
+    uint32_t first, last;
+    if (trees_) {   // the country's city tree: its city list entries
+        if (c.tag >= 0 && static_cast<size_t>(c.tag) < cal_tree_.size() && tree_range(ct_, cal_tree_[static_cast<size_t>(c.tag)], first, last))
+            for (uint32_t e = first; e <= last && 54ull * e + 54 <= cl_.size(); ++e) {
+                const char* n = reinterpret_cast<const char*>(cl_.data() + 54ull * e + 4);
+                parts.push_back(place_part(std::string(n, strnlen(n, 46))));
+            }
+    } else {
+        for (int64_t i = 0; i < n_cty_; ++i)
+            if (cty_tag_[static_cast<size_t>(i)] == c.tag) parts.push_back(place_part(blob_item(cty_names_, i)));
+    }
     rc_blob* joined = join(parts);
     NameList* list = new NameList(rc_upper_sorted_unique(joined));
     rc_blob_free(joined);
@@ -347,6 +427,19 @@ const NameList& AddressData::city_names(const Country& c) {
 }
 
 City AddressData::city(const Country& c, const std::string& upper_name) {
+    uint32_t lo, hi;
+    if (trees_ && c.tag >= 0 && static_cast<size_t>(c.tag) < cal_tree_.size() && tree_range(ct_, cal_tree_[static_cast<size_t>(c.tag)], lo, hi)) {
+        int64_t any = -1;
+        for (uint32_t e = lo; e <= hi && 54ull * e + 54 <= cl_.size(); ++e) {
+            const char* n = reinterpret_cast<const char*>(cl_.data() + 54ull * e + 4);
+            std::string full(n, strnlen(n, 46));
+            if (NameList::upper(place_part(full)) != upper_name) continue;
+            int64_t rec = le32(cl_.data() + 54ull * e);
+            if (full.find(',') == std::string::npos) return city_record(rec);   // the place itself
+            if (any < 0) any = rec;
+        }
+        return city_record(any);
+    }
     int64_t first = -1;
     for (int64_t i = 0; i < n_cty_; ++i) {
         if (cty_tag_[static_cast<size_t>(i)] != c.tag) continue;
@@ -366,6 +459,22 @@ const NameList& AddressData::street_names(const City& city) {
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = street_names_.find(city.record);
     if (it != street_names_.end()) return *it->second;
+    if (trees_) {   // the city's street tree: its street list entries' natural names
+        std::vector<std::string> names;
+        uint32_t lo, hi;
+        if (city.record >= 0 && city.record < n_cty_) {
+            uint32_t e = cty_cl_[static_cast<size_t>(city.record)];
+            if (54ull * e + 54 <= cl_.size() && tree_range(rt_, static_cast<uint32_t>(le32(cl_.data() + 54ull * e + 50)), lo, hi))
+                for (uint32_t k = lo; k <= hi; ++k) {
+                    std::string n = prl_name(k);
+                    if (!n.empty() && n.find(';') == std::string::npos) names.push_back(n);   // not the "core;rest" variants
+                }
+        }
+        rc_blob* joined = join(names);
+        NameList* list = new NameList(rc_upper_sorted_unique(joined));
+        rc_blob_free(joined);
+        return *street_names_.emplace(city.record, std::unique_ptr<NameList>(list)).first->second;
+    }
     std::vector<int64_t> ids;
     const int32_t x0 = static_cast<int32_t>((city.lon_min - kStreetPad) * 1e5), x1 = static_cast<int32_t>((city.lon_max + kStreetPad) * 1e5);
     const int32_t y0 = static_cast<int32_t>((city.lat_min - kStreetPad) * 1e5), y1 = static_cast<int32_t>((city.lat_max + kStreetPad) * 1e5);
@@ -390,6 +499,19 @@ std::string AddressData::road_name(int64_t record) const {
 
 std::vector<StreetPoint> AddressData::street_points(const City& city, const std::string& upper_name) {
     std::vector<StreetPoint> out;
+    if (trees_) {   // the city's street list entries of that name: their road records
+        uint32_t lo, hi;
+        if (city.record < 0 || city.record >= n_cty_) return out;
+        uint32_t e = cty_cl_[static_cast<size_t>(city.record)];
+        if (54ull * e + 54 > cl_.size() || !tree_range(rt_, static_cast<uint32_t>(le32(cl_.data() + 54ull * e + 50)), lo, hi)) return out;
+        for (uint32_t k = lo; k <= hi; ++k) {
+            if (NameList::upper(prl_name(k)) != upper_name) continue;
+            int64_t rd = le32(rl_.data() + 12ull * k);
+            if (rd < 0 || rd >= n_rd_) continue;
+            out.push_back({rd, rd_x_[static_cast<size_t>(rd)] / 1e5, rd_y_[static_cast<size_t>(rd)] / 1e5});
+        }
+        return out;
+    }
     const int32_t x0 = static_cast<int32_t>((city.lon_min - kStreetPad) * 1e5), x1 = static_cast<int32_t>((city.lon_max + kStreetPad) * 1e5);
     const int32_t y0 = static_cast<int32_t>((city.lat_min - kStreetPad) * 1e5), y1 = static_cast<int32_t>((city.lat_max + kStreetPad) * 1e5);
     std::vector<int64_t> ids;

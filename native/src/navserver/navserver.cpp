@@ -3446,6 +3446,42 @@ int route_check(int argc, char** argv) {
     return 0;
 }
 
+// navserver --address <disc> [country [city [street]]]: what the destination entry offers at each
+// step (the countries, a country's cities, a city's streets, a street's road records and
+// house-number ranges), from the disc's search data
+int address_check(int argc, char** argv) {
+    std::string error;
+    if (argc < 3 || !g_disc.open(argv[2], error)) { fprintf(stderr, "address: %s\n", error.c_str()); return 1; }
+    if (!g_addr.load(g_disc, error)) { fprintf(stderr, "address: %s\n", error.c_str()); return 1; }
+    auto show = [](const NameList& l, const char* what) {
+        printf("%lld %s:", static_cast<long long>(l.size()), what);
+        for (int64_t i = 0; i < l.size() && i < 12; ++i) printf(" %s%s", l.at(i).c_str(), i + 1 < std::min<int64_t>(l.size(), 12) ? "," : "");
+        printf(l.size() > 12 ? " ...\n" : "\n");
+    };
+    if (argc < 4) {
+        for (const Country& c : g_addr.countries()) printf("%s (%s, catalog %d)\n", c.name.c_str(), c.iso3.c_str(), c.tag);
+        return 0;
+    }
+    const Country* c = g_addr.country_by_name(NameList::upper(argv[3]));
+    if (!c) { printf("no country %s\n", argv[3]); return 1; }
+    const NameList& cities = g_addr.city_names(*c);
+    show(cities, "cities");
+    if (argc < 5) return 0;
+    City city = g_addr.city(*c, NameList::upper(argv[4]));
+    if (city.record < 0) { printf("no city %s\n", argv[4]); return 1; }
+    printf("city record %lld: %s at %.5f %.5f\n", static_cast<long long>(city.record), city.name.c_str(), city.lon, city.lat);
+    const NameList& streets = g_addr.street_names(city);
+    show(streets, "streets");
+    if (argc < 6) return 0;
+    std::vector<StreetPoint> pts = g_addr.street_points(city, NameList::upper(argv[5]));
+    printf("%zu road records:", pts.size());
+    for (const StreetPoint& p : pts) printf(" %lld (%.5f %.5f)", static_cast<long long>(p.record), p.lon, p.lat);
+    printf("\n");
+    g_addr.load_house_numbers();
+    for (const HouseRange& h : g_addr.house_ranges(pts)) printf("  house numbers %lld-%lld at %.5f %.5f\n", static_cast<long long>(h.lo), static_cast<long long>(h.hi), h.lon, h.lat);
+    return 0;
+}
+
 // navserver --sql <disc> <query> [blob bytes]: rows of POI.DB3, printed (a look into the database)
 int sql_check(int argc, char** argv) {
     std::string error, path;
@@ -3651,6 +3687,7 @@ int main(int argc, char** argv) {
     if (argc > 1 && std::string(argv[1]) == "--route") return route_check(argc, argv);
     if (argc > 1 && std::string(argv[1]) == "--edb") return edb_check(argc, argv);
     if (argc > 1 && std::string(argv[1]) == "--sql") return sql_check(argc, argv);
+    if (argc > 1 && std::string(argv[1]) == "--address") return address_check(argc, argv);
     if (argc < 4) {
         fprintf(stderr, "usage: navserver <log file> <protocol table> <map disc folder or ISO, - for none> [lat lon] [--map-config <file>] "
                         "[--firmware-lib <folder>]\n       navserver --check-disc <map disc> [<firmware's lib/Arriba folder>]\n");

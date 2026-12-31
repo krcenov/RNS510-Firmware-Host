@@ -1,10 +1,16 @@
 // Copyright (c) 2026 Kristiyan (krcenov) - RNS510 Firmware Host, https://github.com/krcenov/RNS510-Firmware-Host
 // Licensed under the PolyForm Noncommercial License 1.0.0 (see LICENSE).
-// Address data for destination input, from the map disc (the same sources
-// the map viewer's address entry uses): countries (eeu.ctr), cities
-// (eeu.cty, grouped by their country tag), streets (eeu.rd names inside a
-// city's padded box) and house-number ranges (eeuz.prd). Every list is
-// sorted, upper-case and distinct, so a typed prefix is one index range.
+// Address data for destination input, from the map disc: countries (eeu.ctr), cities and
+// streets, and house-number ranges (eeuz.prd). Every list is sorted, upper-case and distinct,
+// so a typed prefix is one index range.
+//
+// Cities and streets come the way the unit's own search finds them when the disc has the
+// search trees: a country's city tree (eeu.cal's cityTreeOffset into eeuz.ct) gives its city
+// list entries (eeuz.cl), a city's entry its street tree (roadTreeOffset into eeuz.rt) and that
+// its street list entries (eeuz.rl -> the names in eeuz.prl and the eeu.rd records). A city's
+// country is the eeu.cal record its eeu.cty record names (cataloglistIdMain). Discs without
+// the trees fall back to the map viewer's way: cities grouped by that field and streets by
+// the eeu.rd records inside a city's padded box.
 #pragma once
 #include <cstdint>
 #include <map>
@@ -44,7 +50,7 @@ private:
 struct Country {
     int index = 0;
     std::string name, iso3, iso2;
-    int tag = -1;   // its eeu.cty country tag
+    int tag = -1;   // its eeu.cal catalog id (the cities' country)
 };
 
 struct City {
@@ -105,6 +111,13 @@ private:
     int64_t n_rd_ = 0;
     std::vector<int32_t> rd_x_, rd_y_;
     std::map<int64_t, std::unique_ptr<NameList>> street_names_;   // by city record
+    // the search trees (when the disc has them): decompressed bodies, without their headers
+    bool trees_ = false;
+    std::vector<uint8_t> cl_, ct_, rt_, rl_, prl_;
+    std::vector<uint32_t> cal_tree_;   // per catalog id: its city tree's offset in eeuz.ct
+    std::vector<uint32_t> cty_cl_;     // per eeu.cty record: its entry in its country's city list
+    bool tree_range(const std::vector<uint8_t>& tree, uint32_t off, uint32_t& first, uint32_t& last) const;
+    std::string prl_name(uint32_t rl_entry) const;
     // eeuz.prd
     std::mutex hn_mutex_;
     bool hn_ready_ = false;
