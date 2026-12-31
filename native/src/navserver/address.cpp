@@ -378,6 +378,20 @@ City AddressData::nearest_city(double lon, double lat) const {
     return city_record(best);
 }
 
+City AddressData::road_city(int64_t record) const {
+    if (record < 0 || record >= n_rd_) return City();
+    const uint8_t* r = rd_.data + kHeader + record * kRdRec;
+    int64_t town = r[0] | r[1] << 8 | r[2] << 16;
+    if (town >= n_cty_) return City();
+    return city_record(town);
+}
+
+const Country* AddressData::road_country(int64_t record) const {
+    if (record < 0 || record >= n_rd_) return nullptr;
+    size_t row = rd_.data[kHeader + record * kRdRec + 3];
+    return row < countries_.size() ? &countries_[row] : nullptr;
+}
+
 const Country* AddressData::country_at(double lon, double lat) const {
     City c = nearest_city(lon, lat);
     if (c.record < 0) return nullptr;
@@ -494,7 +508,13 @@ std::string AddressData::road_name(int64_t record) const {
     rc_blob* b = rc_record_names(rd_.data + kHeader, n_rd_, kRdRec, kRdNameOff, kRdNameSize, &record, 1);
     std::string s = rc_blob_count(b) ? blob_item(b, 0) : std::string();
     rc_blob_free(b);
-    return trim(s);
+    s = trim(s);
+    // an unnamed road's record is named "[<record number>]" (the original discs, and the OSM
+    // builder's): no name to show
+    if (s.size() > 2 && s.front() == '[' && s.back() == ']' &&
+        s.find_first_not_of("0123456789", 1) == s.size() - 1)
+        return std::string();
+    return s;
 }
 
 std::vector<StreetPoint> AddressData::street_points(const City& city, const std::string& upper_name) {

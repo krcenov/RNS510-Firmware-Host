@@ -436,10 +436,15 @@ void address_point(Speller& s, double& lat, double& lon, std::string& type) {
 // A location at a point (a POI, a map point, a coordinate entered): the address of the
 // nearest street there
 Value location_at(double lat, double lon) {
-    const Country* c = g_addr.country_at(lon, lat);
-    City city = g_addr.nearest_city(lon, lat);
+    // the street there, and the town and country its record names (as the unit's db_city);
+    // the nearest town when there is no street or the record names none
+    int64_t road = g_addr.nearest_road(lon, lat, 0.01);
+    const Country* c = g_addr.road_country(road);
+    if (!c) c = g_addr.country_at(lon, lat);
+    City city = g_addr.road_city(road);
+    if (city.record < 0) city = g_addr.nearest_city(lon, lat);
     std::string town = city.name.substr(0, city.name.find(','));
-    std::string street = g_addr.road_name(g_addr.nearest_road(lon, lat, 0.01));
+    std::string street = g_addr.road_name(road);
     std::vector<Value> places;
     if (c) places.push_back(place("PLACE_CATALOG", c->name));
     if (!town.empty()) places.push_back(place("PLACE_CITY", town));
@@ -1556,6 +1561,13 @@ void index_range(const Value* f, const Value* t, int64_t n, int64_t& from, int64
     if (from > to) { from = 0; to = -1; }
 }
 
+// a street list entry's town: the one its street's record names, as the unit's street list
+// (db_city); the nearest town when the record names none
+City entry_city(const Pt& p) {
+    City c = g_addr.road_city(g_addr.nearest_road(p.lon, p.lat, 0.002));
+    return c.record >= 0 ? c : g_addr.nearest_city(p.lon, p.lat);
+}
+
 Value street_entry_value(const nav::Route& r, const StreetEntry& e) {
     Pt mid = r.point_at(e.from + e.length / 2);
     // the HMI (RouteListMessage): accumulatedLength is the entry's length, shown in the list;
@@ -1563,7 +1575,7 @@ Value street_entry_value(const nav::Route& r, const StreetEntry& e) {
     // drops the streets driven past)
     return O("StreetListEntry", {{"accumulatedLength", I(static_cast<int64_t>(e.length))},
                                  {"distanceOnRoadToLastNode", I(static_cast<int64_t>(r.length - e.from))},
-                                 {"cityName", S(g_addr.nearest_city(mid.lon, mid.lat).name)},
+                                 {"cityName", S(entry_city(mid).name)},
                                  {"contextChange", E("AREA_INFO_NO_INFO")},
                                  {"countryChanged", B(false)},
                                  {"depth", I(0)},
@@ -3482,6 +3494,23 @@ int address_check(int argc, char** argv) {
     return 0;
 }
 
+// navserver --where <disc> lat lon: what the current-position screen shows there (the nearest
+// street, and the town and country its eeu.rd record names), with the nearest town for comparison
+int where_check(int argc, char** argv) {
+    std::string error;
+    if (argc < 5 || !g_disc.open(argv[2], error)) { fprintf(stderr, "where: %s\n", error.c_str()); return 1; }
+    if (!g_addr.load(g_disc, error)) { fprintf(stderr, "where: %s\n", error.c_str()); return 1; }
+    double lat = std::atof(argv[3]), lon = std::atof(argv[4]);
+    int64_t road = g_addr.nearest_road(lon, lat, 0.01);
+    City rc = g_addr.road_city(road);
+    const Country* c = g_addr.road_country(road);
+    printf("street: %s (eeu.rd %lld)\n", road >= 0 ? g_addr.road_name(road).c_str() : "-", static_cast<long long>(road));
+    printf("its town: %s (eeu.cty %lld)\n", rc.record >= 0 ? rc.name.c_str() : "-", static_cast<long long>(rc.record));
+    printf("its country: %s\n", c ? c->name.c_str() : "-");
+    printf("nearest town: %s\n", g_addr.nearest_city(lon, lat).name.c_str());
+    return 0;
+}
+
 // navserver --sql <disc> <query> [blob bytes]: rows of POI.DB3, printed (a look into the database)
 int sql_check(int argc, char** argv) {
     std::string error, path;
@@ -3688,6 +3717,7 @@ int main(int argc, char** argv) {
     if (argc > 1 && std::string(argv[1]) == "--edb") return edb_check(argc, argv);
     if (argc > 1 && std::string(argv[1]) == "--sql") return sql_check(argc, argv);
     if (argc > 1 && std::string(argv[1]) == "--address") return address_check(argc, argv);
+    if (argc > 1 && std::string(argv[1]) == "--where") return where_check(argc, argv);
     if (argc < 4) {
         fprintf(stderr, "usage: navserver <log file> <protocol table> <map disc folder or ISO, - for none> [lat lon] [--map-config <file>] "
                         "[--firmware-lib <folder>]\n       navserver --check-disc <map disc> [<firmware's lib/Arriba folder>]\n");

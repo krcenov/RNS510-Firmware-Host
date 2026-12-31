@@ -88,6 +88,11 @@ public:
     const NameList& street_names(const City& city);
     std::vector<StreetPoint> street_points(const City& city, const std::string& upper_name);
     std::string road_name(int64_t record) const;
+    // A street record's own town and country, as the unit's db_city reads them: eeu.rd's
+    // cityAndCountryID, the eeu.cty record in bytes 0-2 and the eeu.ctr row in byte 3. A town
+    // record -1 / nullptr when the record holds none that exists (then use nearest_city)
+    City road_city(int64_t record) const;
+    const Country* road_country(int64_t record) const;
     int64_t nearest_road(double lon, double lat, double max_deg) const;
     // House-number ranges of a street's records, sorted by their low number (empty until loaded).
     std::vector<HouseRange> house_ranges(const std::vector<StreetPoint>& street);
