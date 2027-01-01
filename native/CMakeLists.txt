@@ -40,7 +40,7 @@ endif()
 # stand-in for the navigation engine (navcore) the firmware's Java HMI talks to over TCP
 add_executable(navserver src/navserver/navserver.cpp src/navserver/proto.cpp src/navserver/disc.cpp
   src/navserver/address.cpp src/navserver/route.cpp src/navserver/mapview.cpp src/navserver/fea.cpp src/navserver/poi.cpp src/navserver/edb.cpp
-  src/navserver/disccheck.cpp)
+  src/navserver/disccheck.cpp src/navserver/conform.cpp)
 target_include_directories(navserver PRIVATE src)
 target_link_libraries(navserver PRIVATE rns510core)
 if(MSVC)

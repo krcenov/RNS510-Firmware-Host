@@ -98,8 +98,11 @@ public:
     std::vector<HouseRange> house_ranges(const std::vector<StreetPoint>& street);
     void load_house_numbers();   // the eeuz.prd pass (seconds): run on a worker thread
 
-private:
+    // eeu.cty: how many town records, and one of them
+    int64_t city_count() const { return n_cty_; }
     City city_record(int64_t i) const;
+
+private:
 
     Disc* disc_ = nullptr;
     std::vector<Country> countries_;

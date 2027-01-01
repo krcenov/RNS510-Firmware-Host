@@ -115,7 +115,8 @@ RC_API int64_t rc_kd_tile_boxes(const uint8_t* nodes, int64_t kd_cnt, int32_t mi
 // decoder (anything it would reject). Arrays (int64) by index:
 //  0 seginfo, 1 left, 2 right, 3 starts (segments + 1), 4 lon, 5 lat (1e-5
 //  degrees), 6 marker, 7 ban_from, 8 ban_to, 9 ban_side, 10 ns_start,
-//  11 ns_count, 12 slot_seg, 13 slot_side.
+//  11 ns_count, 12 slot_seg, 13 slot_side; and (not in rc_parcel_pack) 14 the rank of each node
+//  record (by node id, like ns_start; -1 where no record starts).
 typedef struct rc_parcel rc_parcel;
 RC_API rc_parcel* rc_parcel_decode(const uint8_t* b, int64_t blen, int64_t pos_off, int64_t pos_size,
                                    int64_t pos_cnt, int64_t exc_off, int64_t exc_size, int64_t exc_cnt,

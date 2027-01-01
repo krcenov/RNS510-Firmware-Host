@@ -97,6 +97,8 @@ class RoadNet {
 public:
     ~RoadNet();
     bool open(Disc& disc, AddressData& addr, std::string& error);
+    // for the --ranks check: segments carry their eeu.si rank (bits 0-2) in place of their class
+    static inline bool rank_as_class = false;
     // A route from `from` to `to`; false if either end has no road nearby or no route is found.
     bool route(Pt from, Pt to, const Options& opts, Route& out, std::string& why);
     // A point on a routable road for `p`: `p` itself when a road is within the snapping distance,
@@ -108,6 +110,8 @@ public:
     // from a cache of its own.
     std::vector<int64_t> tiles_in_box(int layer, double x0, double x1, double y0, double y1) const;
     TileP draw_tile(int layer, int64_t id);
+    // A tile's decompressed parcel, as stored (empty when it can't be read).
+    std::vector<uint8_t> parcel(int layer, int64_t id);
     // A road's name (eeu.rd record; "" when it has none).
     std::string road_name(int64_t record) const;
 

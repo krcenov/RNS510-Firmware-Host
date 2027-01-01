@@ -3458,6 +3458,114 @@ int route_check(int argc, char** argv) {
     return 0;
 }
 
+int conform_check(int argc, char** argv);   // conform.cpp
+int unitroute_check(int argc, char** argv);   // conform.cpp
+
+// navserver --ranks <disc> lon0 lat0 lon1 lat1: how each road rank's mp0 segments hang together
+// in a box (the unit's route search keeps to ranks >= r once it is a few hundred junctions away
+// from the start and the destination, RouteCalculation::suppress): per rank, the segments, the
+// separate networks they form and the share of the largest
+int ranks_check(int argc, char** argv) {
+    std::string error;
+    RoadNet::rank_as_class = true;
+    if (argc < 7 || !g_disc.open(argv[2], error)) { fprintf(stderr, "ranks: %s\n", error.c_str()); return 1; }
+    if (!g_addr.load(g_disc, error)) { fprintf(stderr, "ranks: %s\n", error.c_str()); return 1; }
+    if (!g_net.open(g_disc, g_addr, error)) { fprintf(stderr, "ranks: %s\n", error.c_str()); return 1; }
+    double x0 = std::atof(argv[3]), y0 = std::atof(argv[4]), x1 = std::atof(argv[5]), y1 = std::atof(argv[6]);
+    struct E { int rank; Key a, b; };
+    std::vector<E> es;
+    std::map<Key, int64_t> at;   // junction -> index
+    auto id = [&](const Key& k) { auto it = at.emplace(k, static_cast<int64_t>(at.size())).first; return it->second; };
+    const double k0 = 1e5;
+    for (int64_t t : g_net.tiles_in_box(0, x0, x1, y0, y1)) {
+        TileP tp = g_net.draw_tile(0, t);
+        for (int64_t i = 0; i < tp->m; ++i) {
+            const Key& a = tp->a[static_cast<size_t>(i)];
+            if (a.first < x0 * k0 || a.first > x1 * k0 || a.second < y0 * k0 || a.second > y1 * k0) continue;
+            es.push_back({tp->klass[static_cast<size_t>(i)], a, tp->b[static_cast<size_t>(i)]});
+        }
+    }
+    std::vector<int64_t> ea(es.size()), eb(es.size());
+    for (size_t i = 0; i < es.size(); ++i) { ea[i] = id(es[i].a); eb[i] = id(es[i].b); }
+    int64_t count[8] = {};
+    for (const E& e : es) ++count[e.rank & 7];
+    printf("%zu segments in the box; by rank:", es.size());
+    for (int r = 0; r < 8; ++r) if (count[r]) printf(" %d: %lld", r, static_cast<long long>(count[r]));
+    printf("\n");
+    for (int r = 1; r <= 4; ++r) {
+        std::vector<int64_t> up(at.size());
+        for (size_t v = 0; v < up.size(); ++v) up[v] = static_cast<int64_t>(v);
+        auto find = [&](int64_t x) { while (up[x] != x) { up[x] = up[up[x]]; x = up[x]; } return x; };
+        int64_t n = 0;
+        for (size_t i = 0; i < es.size(); ++i) {
+            if (es[i].rank < r) continue;
+            ++n;
+            int64_t a = find(ea[i]), b = find(eb[i]);
+            if (a != b) up[a] = b;
+        }
+        std::map<int64_t, int64_t> size;
+        for (size_t i = 0; i < es.size(); ++i) if (es[i].rank >= r) ++size[find(ea[i])];
+        int64_t big = 0;
+        for (auto& [k, v] : size) big = std::max(big, v);
+        printf("rank %d+: %lld segments, %zu networks, largest %.1f%%\n", r, static_cast<long long>(n), size.size(),
+               n ? 100.0 * static_cast<double>(big) / static_cast<double>(n) : 0.0);
+    }
+    // the generalised layers in the same box: their segments' ranks
+    for (int L = 1; L < kLayers; ++L) {
+        int64_t c[8] = {}, all = 0;
+        for (int64_t t : g_net.tiles_in_box(L, x0, x1, y0, y1)) {
+            TileP tp = g_net.draw_tile(L, t);
+            for (int64_t i = 0; i < tp->m; ++i) {
+                const Key& a = tp->a[static_cast<size_t>(i)];
+                if (a.first < x0 * k0 || a.first > x1 * k0 || a.second < y0 * k0 || a.second > y1 * k0) continue;
+                ++c[tp->klass[static_cast<size_t>(i)] & 7];
+                ++all;
+            }
+        }
+        printf("mg%d: %lld segments; by rank:", L, static_cast<long long>(all));
+        for (int r = 0; r < 8; ++r) if (c[r]) printf(" %d: %lld", r, static_cast<long long>(c[r]));
+        printf("\n");
+    }
+    return 0;
+}
+
+// navserver --segs <disc> lon lat [radius m]: the segments of every layer with an end near a
+// point (ends, length, class), to compare the layers at a junction
+int segs_check(int argc, char** argv) {
+    std::string error;
+    if (argc < 5 || !g_disc.open(argv[2], error)) { fprintf(stderr, "segs: %s\n", error.c_str()); return 1; }
+    if (!g_addr.load(g_disc, error)) { fprintf(stderr, "segs: %s\n", error.c_str()); return 1; }
+    if (!g_net.open(g_disc, g_addr, error)) { fprintf(stderr, "segs: %s\n", error.c_str()); return 1; }
+    double lon = std::atof(argv[3]), lat = std::atof(argv[4]), rad = argc > 5 ? std::atof(argv[5]) : 30;
+    double dy = rad / 111320.0, dx = dy / std::cos(lat * 3.14159265358979 / 180.0);
+    for (int L = 0; L < kLayers; ++L)
+        for (int64_t t : g_net.tiles_in_box(L, lon - dx, lon + dx, lat - dy, lat + dy)) {
+            TileP tp = g_net.draw_tile(L, t);
+            for (int64_t i = 0; i < tp->m; ++i) {
+                const Key& a = tp->a[static_cast<size_t>(i)];
+                const Key& b = tp->b[static_cast<size_t>(i)];
+                auto close_to = [&](const Key& k) { return std::fabs(k.first / 1e5 - lon) <= dx && std::fabs(k.second / 1e5 - lat) <= dy; };
+                if (!close_to(a) && !close_to(b)) continue;
+                printf("L%d tile %lld seg %lld: %lld/%lld -> %lld/%lld  %.0f m class %d %s%s\n", L, static_cast<long long>(t),
+                       static_cast<long long>(i), static_cast<long long>(a.first), static_cast<long long>(a.second),
+                       static_cast<long long>(b.first), static_cast<long long>(b.second), tp->length[static_cast<size_t>(i)],
+                       tp->klass[static_cast<size_t>(i)], tp->l2r[static_cast<size_t>(i)] ? ">" : "", tp->r2l[static_cast<size_t>(i)] ? "<" : "");
+            }
+        }
+    return 0;
+}
+
+// navserver --tiles <disc> layer lon0 lat0 lon1 lat1: the tile numbers of a layer meeting a box
+int tiles_check(int argc, char** argv) {
+    std::string error;
+    if (argc < 8 || !g_disc.open(argv[2], error)) { fprintf(stderr, "tiles: %s\n", error.c_str()); return 1; }
+    if (!g_addr.load(g_disc, error)) { fprintf(stderr, "tiles: %s\n", error.c_str()); return 1; }
+    if (!g_net.open(g_disc, g_addr, error)) { fprintf(stderr, "tiles: %s\n", error.c_str()); return 1; }
+    for (int64_t t : g_net.tiles_in_box(std::atoi(argv[3]), std::atof(argv[4]), std::atof(argv[6]), std::atof(argv[5]), std::atof(argv[7])))
+        printf("%lld\n", static_cast<long long>(t));
+    return 0;
+}
+
 // navserver --address <disc> [country [city [street]]]: what the destination entry offers at each
 // step (the countries, a country's cities, a city's streets, a street's road records and
 // house-number ranges), from the disc's search data
@@ -3714,6 +3822,11 @@ bool load_map(const std::string& path, std::string& error) {
 int main(int argc, char** argv) {
     if (argc > 1 && std::string(argv[1]) == "--check-disc") return disc_check(argc, argv);
     if (argc > 1 && std::string(argv[1]) == "--route") return route_check(argc, argv);
+    if (argc > 1 && std::string(argv[1]) == "--ranks") return ranks_check(argc, argv);
+    if (argc > 1 && std::string(argv[1]) == "--conform") return conform_check(argc, argv);
+    if (argc > 1 && std::string(argv[1]) == "--unitroute") return unitroute_check(argc, argv);
+    if (argc > 1 && std::string(argv[1]) == "--tiles") return tiles_check(argc, argv);
+    if (argc > 1 && std::string(argv[1]) == "--segs") return segs_check(argc, argv);
     if (argc > 1 && std::string(argv[1]) == "--edb") return edb_check(argc, argv);
     if (argc > 1 && std::string(argv[1]) == "--sql") return sql_check(argc, argv);
     if (argc > 1 && std::string(argv[1]) == "--address") return address_check(argc, argv);

@@ -493,6 +493,7 @@ int64_t rc_kd_tile_boxes(const uint8_t* nodes, int64_t kd_cnt, int32_t min_long,
 
 struct rc_parcel {
     std::vector<int64_t> a[14];
+    std::vector<int64_t> node_rank;   // array 14: each node record's rank (its meta byte, bits 0-2)
 };
 
 namespace {
@@ -605,6 +606,7 @@ rc_parcel* rc_parcel_decode(const uint8_t* b, int64_t blen, int64_t pos_off, int
     auto& slot_side = out->a[13];
     ns_start.assign(static_cast<size_t>(max_nodes), -1);
     ns_count.assign(static_cast<size_t>(max_nodes), 0);
+    out->node_rank.assign(static_cast<size_t>(max_nodes), -1);
     slot_seg.reserve(static_cast<size_t>(nodes_size / 2 + 1));
     slot_side.reserve(static_cast<size_t>(nodes_size / 2 + 1));
     int64_t node_id = 0;
@@ -629,6 +631,7 @@ rc_parcel* rc_parcel_decode(const uint8_t* b, int64_t blen, int64_t pos_off, int
         if (node_id >= max_nodes) return fail();
         ns_start[node_id] = static_cast<int64_t>(slot_seg.size());
         ns_count[node_id] = nslots;
+        out->node_rank[node_id] = b[count > 4 ? pos + 2 : pos + 1] & 7;
         for (int64_t i = 0; i < nslots; ++i) {
             int64_t sidx = u16(b, base + 2 * i) & 0x0FFF;
             if (sidx >= seg_cnt) return fail();
@@ -732,6 +735,7 @@ rc_parcel* rc_parcel_decode(const uint8_t* b, int64_t blen, int64_t pos_off, int
 }
 
 const int64_t* rc_parcel_array(const rc_parcel* p, int32_t which, int64_t* len) {
+    if (which == 14) { *len = static_cast<int64_t>(p->node_rank.size()); return p->node_rank.data(); }
     if (which < 0 || which >= 14) { *len = 0; return nullptr; }
     *len = static_cast<int64_t>(p->a[which].size());
     return p->a[which].data();

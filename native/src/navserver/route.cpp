@@ -154,7 +154,7 @@ bool RoadNet::open(Disc& disc, AddressData& addr, std::string& error) {
     std::vector<int32_t> klass(static_cast<size_t>(n));
     for (int64_t i = 0; i < n; ++i) {
         const uint8_t* r = si.data + 94 + i * 8;
-        klass[static_cast<size_t>(i)] = (r[0] >> 3) & 15;
+        klass[static_cast<size_t>(i)] = rank_as_class ? r[0] & 7 : (r[0] >> 3) & 15;
         l2r[static_cast<size_t>(i)] = r[1] & 1;          // driveable_lower: left node -> right node
         r2l[static_cast<size_t>(i)] = (r[1] >> 1) & 1;   // drivable_upper: right node -> left node
         // "toll roads" (the unit's only toll option): a toll to pay on them, not vignette roads
@@ -258,6 +258,15 @@ TileP RoadNet::draw_tile(int layer, int64_t id) {
 }
 
 // One tile read from the disc and decoded: the route graph and the drawing geometry.
+std::vector<uint8_t> RoadNet::parcel(int layer, int64_t id) {
+    uint8_t* raw = nullptr;
+    int64_t len = rc_rtiles_parcel(rt_, layer, id, &raw);
+    std::vector<uint8_t> out;
+    if (len > 0 && raw) out.assign(raw, raw + len);
+    if (raw) rc_rtiles_free_parcel(raw);
+    return out;
+}
+
 TileP RoadNet::decode(int layer, int64_t id) {
     TileP t = std::make_shared<Tile>();
     t->layer = layer;
