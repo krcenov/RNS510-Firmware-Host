@@ -201,8 +201,11 @@ bool RoadNet::open_layer(int k, const std::string& name, std::string& error) {
         L.complen[static_cast<size_t>(i)] = u16(e + 6);
     }
     // the map header (box, tile count, k-d node count) near the start, then the nodes
+    // at 94 on every disc seen (after the 94-byte file header); else the first place whose tile
+    // count matches (a chance match can come earlier: a Croatia build's mg2 matched at 91)
     int64_t head = -1;
-    for (int64_t i = 0; i < 400 - 28; ++i)
+    if (size > 94 + 28 && u32(d + 94 + 18) == static_cast<uint32_t>(n)) head = 94;
+    for (int64_t i = 0; head < 0 && i < 400 - 28; ++i)
         if (u32(d + 80 + i + 18) == static_cast<uint32_t>(n)) { head = 80 + i; break; }
     if (head < 0) { error = name + ": no k-d tree"; return false; }
     int32_t x0 = static_cast<int32_t>(u32(d + head)), y0 = static_cast<int32_t>(u32(d + head + 4));

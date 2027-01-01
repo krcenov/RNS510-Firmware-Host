@@ -59,6 +59,10 @@ class PoiData;
 
 class Edb {
 public:
+    Edb() = default;
+    Edb(const Edb&) = delete;
+    Edb& operator=(const Edb&) = delete;
+    ~Edb();
     bool open(Disc& disc, std::string& error);
     bool ready() const { return db_ != nullptr; }
     void pois(const PoiData* p) { pois_ = p; }   // the loaded POI positions (searches)

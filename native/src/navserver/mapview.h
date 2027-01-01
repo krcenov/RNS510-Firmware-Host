@@ -13,6 +13,7 @@
 #pragma once
 #include <cstdint>
 #include <functional>
+#include <shared_mutex>
 #include <string>
 #include <vector>
 
@@ -61,6 +62,10 @@ public:
     // firmware's mapconfig_day.xml (colours), may be empty.
     void start(RoadNet* net, const class FeaFile* fea, const std::string& map_config,
                std::function<void(const std::string&)> log = nullptr);
+    // The lock the open map is read under (navserver's g_map_rw): each frame holds it shared.
+    void map_lock(std::shared_mutex* m);
+    // The map was reopened (another disc): the cached tiles, parcels and names are dropped.
+    void map_changed(const class FeaFile* fea);
     // The disc's countries (eeu.ctr index -> ISO 3166 alpha-3): road-number label styles.
     void countries(std::vector<std::string> iso3_by_index);
     // Points of interest: the data (once loaded) and the partitions shown (ShowPOIReq).

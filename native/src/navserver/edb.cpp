@@ -268,6 +268,10 @@ bool wants(int64_t flags, int type) { return (flags >> (type - 1)) & 1; }
 
 }  // namespace
 
+Edb::~Edb() {
+    if (db_) rc_db_close(db_);
+}
+
 bool Edb::open(Disc& disc, std::string& error) {
     std::string path;
     uint64_t offset = 0;

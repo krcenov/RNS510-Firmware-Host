@@ -18,6 +18,8 @@
 //   town points on a road        DestinationEvaluation attaches a town destination to a road,
 //                                first within a few metres (find_on_rd_pos2)
 //   routes the unit's search finds: an emulation of the unit's route search, with its rank cut-off
+//                                and its climb onto the coarse layers, for every route option
+//   tile limits                  junction ids (tile << 12 | node id), 12-bit slot indexes, 8 slots
 //
 // The unit's search (RouteCalculation::suppress, engine 6276): in each direction it counts the
 // junctions it expands per rank r once it has expanded one of a higher rank; when rank r's count
@@ -62,6 +64,7 @@ using XY = std::pair<int64_t, int64_t>;   // 1e-5 degrees
 
 struct Seg {
     int si = 0;
+    int marker = 0;                            // bit 0: left end in another tile, bit 1: right end
     std::vector<XY> pts;
 };
 struct Node {
@@ -75,6 +78,7 @@ struct Tile {
     std::map<int64_t, Node> nodes;             // by node id
     std::vector<int> named;                    // per segment: has a name record
     std::vector<uint32_t> roads;               // the eeu.rd records named
+    int64_t node_ids = 0, bytes = 0, most_slots = 0;   // node ids used (positions), parcel size
 };
 
 struct DiscData {
@@ -131,19 +135,23 @@ struct DiscData {
             const int64_t* a = rc_parcel_array(p, w, &n);
             return std::vector<int64_t>(a, a + n);
         };
-        auto si = arr(0), st = arr(3), lon = arr(4), lat = arr(5), ns_start = arr(10), ns_count = arr(11),
+        auto si = arr(0), st = arr(3), lon = arr(4), lat = arr(5), marker = arr(6), ns_start = arr(10), ns_count = arr(11),
              slot_seg = arr(12), slot_side = arr(13), node_rank = arr(14);
+        t.node_ids = v[1];
+        t.bytes = blen;
         rc_parcel_free(p);
         const size_t m = si.size();
         t.segs.resize(m);
         for (size_t i = 0; i < m; ++i) {
             t.segs[i].si = static_cast<int>(si[i]);
+            t.segs[i].marker = i < marker.size() ? static_cast<int>(marker[i]) : 0;
             for (int64_t q = st[i]; q < st[i + 1]; ++q) t.segs[i].pts.push_back({lon[q], lat[q]});
         }
         for (size_t k = 0; k < ns_start.size(); ++k) {
             if (ns_start[k] < 0 || ns_count[k] <= 0) continue;
             Node n;
             n.rank = static_cast<int>(node_rank[k]);
+            t.most_slots = std::max<int64_t>(t.most_slots, ns_count[k]);
             for (int64_t j = 0; j < ns_count[k]; ++j) {
                 int s = static_cast<int>(slot_seg[ns_start[k] + j]), side = static_cast<int>(slot_side[ns_start[k] + j]);
                 n.slots.push_back({s, side});
@@ -374,77 +382,165 @@ Result r_node_rank(const std::vector<std::map<XY, Junction>>& J) {
     return {pct(static_cast<double>(ok), static_cast<double>(n)), std::to_string(ok) + "/" + std::to_string(n) + " mp0 junctions"};
 }
 
-// One search from a to b on the mp0 graph: bidirectional, by length. With `unit`, the unit's rank
-// cut-off in each direction (RouteCalculation::suppress). True when the two searches meet.
-bool search(const Graph& g, int a, int b, bool unit) {
+// Every layer's roads in the box, on one set of junctions (by position), for the emulated search.
+struct Layered {
+    std::vector<XY> pos;
+    struct E { int a, b, rank; bool fwd, back, exc_a, exc_b; double len; };
+    std::vector<E> e[kLayers];
+    std::vector<std::vector<int>> adj[kLayers];
+};
+
+Layered layered_graph(const DiscData& d) {
+    Layered g;
+    std::map<XY, int> at;
+    auto id = [&](const XY& p) {
+        auto it = at.emplace(p, static_cast<int>(g.pos.size()));
+        if (it.second) g.pos.push_back(p);
+        return it.first->second;
+    };
+    for (int k = 0; k < kLayers; ++k) {
+        std::set<std::pair<XY, XY>> seen;
+        for (const Tile& t : d.layer[k])
+            for (const Seg& s : t.segs) {
+                if (s.pts.size() < 2 || !d.inside(s.pts.front()) || !d.inside(s.pts.back())) continue;
+                if (!seen.insert({s.pts.front(), s.pts.back()}).second) continue;
+                double len = 0;
+                for (size_t q = 1; q < s.pts.size(); ++q) {
+                    double c = std::cos(s.pts[q].second / 1e5 * 3.14159265358979 / 180.0);
+                    len += std::hypot((s.pts[q].first - s.pts[q - 1].first) * c, static_cast<double>(s.pts[q].second - s.pts[q - 1].second)) * 1.1132;
+                }
+                bool ok = s.si >= 0 && static_cast<size_t>(s.si) < d.rank.size();
+                g.e[k].push_back({id(s.pts.front()), id(s.pts.back()), ok ? d.rank[s.si] : 0, ok && d.l2r[s.si],
+                                  ok && d.r2l[s.si], (s.marker & 1) != 0, (s.marker & 2) != 0, len});
+            }
+    }
+    for (int k = 0; k < kLayers; ++k) {
+        g.adj[k].resize(g.pos.size());
+        for (size_t i = 0; i < g.e[k].size(); ++i) {
+            g.adj[k][g.e[k][i].a].push_back(static_cast<int>(i));
+            g.adj[k][g.e[k][i].b].push_back(static_cast<int>(i));
+        }
+    }
+    return g;
+}
+
+// The route option limit tables the unit has built in (RCConfig defaults, SEG_SUPPRESS_LIMITS
+// for ranks 0-3): fastest; avoid motorways and shortest; prefer motorways. Economic has none.
+const int64_t kOptionLimits[3][8] = {{400, 400, 900, 4700, 0, 0, 0, 0},
+                                     {400, 400, 1000, 50000, 0, 0, 0, 0},
+                                     {400, 400, 800, 3000, 0, 0, 0, 0}};
+const char* kOptionNames[3] = {"fastest", "shortest / avoid motorways", "prefer motorways"};
+
+// One search from a to b, as the unit's (RouteCalculation::expand / suppress): from both ends at
+// once, by length. With `limits`, the rank cut-off in each direction, and the layers: a junction
+// reached across a tile's edge has no id yet, and the unit finds it on the layer of the lowest
+// rank it still expands (falling back to mp0 when it is not there), then follows that layer's
+// roads. Without `limits`, plain, on mp0. True when the two searches meet; false when either
+// direction runs dry, where the unit gives up.
+bool search(const Layered& g, int a, int b, const int64_t* limits) {
+    const size_t n = g.pos.size();
+    struct Item { double d; int v, layer, rank; bool operator>(const Item& o) const { return d > o.d; } };
     struct Dir {
         std::vector<double> dist;
         std::vector<int8_t> done;
-        std::priority_queue<std::pair<double, std::pair<int, int>>, std::vector<std::pair<double, std::pair<int, int>>>,
-                            std::greater<>> open;   // (dist, (node, rank it was reached by))
+        std::priority_queue<Item, std::vector<Item>, std::greater<>> open;
         int64_t count[8] = {};
         unsigned counting = 0, dropped = 0;
     } dir[2];
     int start[2] = {a, b};
     for (int k = 0; k < 2; ++k) {
-        dir[k].dist.assign(g.pos.size(), 1e18);
-        dir[k].done.assign(g.pos.size(), 0);
+        dir[k].dist.assign(n, 1e18);
+        dir[k].done.assign(n, 0);
         int r0 = 0;
-        for (int e : g.adj[start[k]]) r0 = std::max(r0, g.e[e].rank);
+        for (int e : g.adj[0][start[k]]) r0 = std::max(r0, g.e[0][e].rank);
         dir[k].dist[start[k]] = 0;
-        dir[k].open.push({0.0, {start[k], r0}});
-        std::copy(kLimits, kLimits + 8, dir[k].count);
+        dir[k].open.push({0.0, start[k], 0, r0});
+        if (limits) std::copy(limits, limits + 8, dir[k].count);
     }
     for (;;) {
         if (dir[0].open.empty() || dir[1].open.empty()) return false;   // a direction ran dry: the unit ends
-        int k = dir[0].open.top().first <= dir[1].open.top().first ? 0 : 1;
+        int k = dir[0].open.top().d <= dir[1].open.top().d ? 0 : 1;
         Dir& D = dir[k];
-        auto [dd, nr] = D.open.top();
+        Item it = D.open.top();
         D.open.pop();
-        auto [v, r] = nr;
-        if (D.done[v] || dd > D.dist[v]) continue;
-        if (dir[1 - k].done[v]) return true;
-        if (unit) {
+        if (D.done[it.v] || it.d > D.dist[it.v]) continue;
+        if (dir[1 - k].done[it.v]) return true;
+        int layer = it.layer;
+        if (limits) {
+            int r = it.rank;
             if (D.dropped >> r & 1) continue;                          // a dropped rank
-            if ((D.counting >> r & 1) && kLimits[r] > 0 && --D.count[r] <= 0) {
+            if ((D.counting >> r & 1) && limits[r] > 0 && --D.count[r] <= 0) {
                 D.dropped = (2u << r) - 1;                              // this rank and every lower one
                 continue;
             }
-            for (int q = 0; q < r; ++q) if (kLimits[q] > 0) D.counting |= 1u << q;   // lower ranks start counting
+            for (int q = 0; q < r; ++q) if (limits[q] > 0) D.counting |= 1u << q;   // lower ranks start counting
+            if (layer < 0) {                                            // found by position
+                layer = 0;
+                while (layer < kLayers - 1 && (D.dropped >> layer & 1)) ++layer;
+                if (g.adj[layer][it.v].empty()) layer = 0;              // not on that layer: mp0
+            }
+        } else {
+            layer = 0;
         }
-        D.done[v] = 1;
-        for (int ei : g.adj[v]) {
-            const auto& e = g.e[ei];
-            bool from_a = e.a == v;
+        D.done[it.v] = 1;
+        for (int ei : g.adj[layer][it.v]) {
+            const auto& e = g.e[layer][ei];
+            bool from_a = e.a == it.v;
             int w = from_a ? e.b : e.a;
             // forward search drives along the segment; the reverse one against it
             bool can = k == 0 ? (from_a ? e.fwd : e.back) : (from_a ? e.back : e.fwd);
             if (!can || D.done[w]) continue;
-            double nd = dd + e.len;
-            if (nd < D.dist[w]) { D.dist[w] = nd; D.open.push({nd, {w, e.rank}}); }
+            double nd = it.d + e.len;
+            bool across = from_a ? e.exc_b : e.exc_a;                   // the far end is in another tile
+            if (nd < D.dist[w]) { D.dist[w] = nd; D.open.push({nd, w, across ? -1 : layer, e.rank}); }
         }
     }
 }
 
-Result r_unit_routes(const Graph& g) {
+Result r_unit_routes(const Layered& g) {
     if (g.pos.empty()) return {NAN, "no roads"};
-    // pairs of junctions at least 15 km apart, fixed seed
+    // pairs of mp0 junctions at least 15 km apart, fixed seed; each route searched with every
+    // built-in limit table, and counted found only when all of them find it
     std::mt19937 rng(5);
     std::uniform_int_distribution<size_t> pick(0, g.pos.size() - 1);
-    int tried = 0, plain = 0, unit = 0, attempts = 0;
-    while (tried < 30 && attempts < 3000) {
+    int tried = 0, plain = 0, all = 0, attempts = 0, per[3] = {};
+    while (tried < 30 && attempts < 5000) {
         ++attempts;
         int a = static_cast<int>(pick(rng)), b = static_cast<int>(pick(rng));
+        if (g.adj[0][a].empty() || g.adj[0][b].empty()) continue;
         double k = std::cos(g.pos[a].second / 1e5 * 3.14159265358979 / 180.0);
         double km = std::hypot((g.pos[a].first - g.pos[b].first) * k, static_cast<double>(g.pos[a].second - g.pos[b].second)) * 1.1132e-3;
-        if (km < 15 || g.adj[a].empty() || g.adj[b].empty()) continue;
+        if (km < 15) continue;
         ++tried;
-        if (!search(g, a, b, false)) continue;
+        if (!search(g, a, b, nullptr)) continue;
         ++plain;
-        unit += search(g, a, b, true);
+        bool every = true;
+        for (int o = 0; o < 3; ++o) { bool f = search(g, a, b, kOptionLimits[o]); per[o] += f; every = every && f; }
+        all += every;
     }
-    return {pct(unit, plain), std::to_string(unit) + " of " + std::to_string(plain) +
-                                  " routes over 15 km found with the unit's rank cut-off (limits 400:400:800:3000)"};
+    std::string txt = std::to_string(all) + " of " + std::to_string(plain) + " routes over 15 km found with every option's rank cut-off, on the layers (";
+    for (int o = 0; o < 3; ++o) txt += std::string(o ? "; " : "") + kOptionNames[o] + " " + std::to_string(per[o]);
+    return {pct(all, plain), txt + ")"};
+}
+
+// The tile limits: a junction is addressed as (tile << 12 | node id) in the unit's virtual ids
+// and in eeu.il, so only node ids below 4096 are reachable; a slot holds a 12-bit segment index;
+// a junction has at most 8 slots.
+Result r_tile_limits(const DiscData& d) {
+    int64_t n = 0, ok = 0, ids = 0, segs = 0, slots = 0, bytes = 0;
+    for (int k = 0; k < kLayers; ++k)
+        for (const Tile& t : d.layer[k]) {
+            ++n;
+            ok += t.node_ids <= 4096 && t.segs.size() <= 4096 && t.most_slots <= 8;
+            ids = std::max(ids, t.node_ids);
+            segs = std::max<int64_t>(segs, static_cast<int64_t>(t.segs.size()));
+            slots = std::max(slots, t.most_slots);
+            bytes = std::max(bytes, t.bytes);
+        }
+    char buf[200];
+    snprintf(buf, sizeof buf, "%lld/%lld tiles; largest: %lld node ids, %lld segments, %lld slots, %lld bytes", static_cast<long long>(ok),
+             static_cast<long long>(n), static_cast<long long>(ids), static_cast<long long>(segs), static_cast<long long>(slots), static_cast<long long>(bytes));
+    return {pct(static_cast<double>(ok), static_cast<double>(n)), buf};
 }
 
 // DestinationEvaluation::evaluateCoordinateDestination attaches a point destination (a whole
@@ -509,7 +605,8 @@ std::vector<std::pair<std::string, Result>> measure(const DiscData& d) {
     out.push_back({"slot numbers same on every layer", r_slots(J)});
     out.push_back({"segment rank = lower junction rank", r_rank_min(d, J)});
     out.push_back({"junction rank = coarsest layer", r_node_rank(J)});
-    out.push_back({"routes the unit's search finds", r_unit_routes(g)});
+    out.push_back({"routes the unit's search finds", r_unit_routes(layered_graph(d))});
+    out.push_back({"tile limits (4096 ids, 8 slots)", r_tile_limits(d)});
     out.push_back({"town points on a road (8 m)", r_town_points(d)});
     return out;
 }
@@ -522,11 +619,14 @@ int conform_check(int argc, char** argv) {
         return 2;
     }
     double box[4] = {std::atof(argv[4]), std::atof(argv[5]), std::atof(argv[6]), std::atof(argv[7])};
-    auto ref = std::make_unique<DiscData>(), ours = std::make_unique<DiscData>();
+    // one disc at a time (each disc's tiles and search graph take a lot of memory)
     std::string error;
-    if (!ref->open(argv[2], box, error)) { fprintf(stderr, "conform: %s: %s\n", argv[2], error.c_str()); return 2; }
-    if (!ours->open(argv[3], box, error)) { fprintf(stderr, "conform: %s: %s\n", argv[3], error.c_str()); return 2; }
-    auto a = measure(*ref), b = measure(*ours);
+    std::vector<std::pair<std::string, Result>> a, b;
+    for (int k = 0; k < 2; ++k) {
+        auto d = std::make_unique<DiscData>();
+        if (!d->open(argv[2 + k], box, error)) { fprintf(stderr, "conform: %s: %s\n", argv[2 + k], error.c_str()); return 2; }
+        (k ? b : a) = measure(*d);
+    }
     printf("%-36s %10s %10s\n", "rule", "reference", "ours");
     int bad = 0;
     for (size_t i = 0; i < a.size(); ++i) {
@@ -553,12 +653,12 @@ int unitroute_check(int argc, char** argv) {
     auto d = std::make_unique<DiscData>();
     std::string error;
     if (!d->open(argv[2], box, error)) { fprintf(stderr, "unitroute: %s\n", error.c_str()); return 2; }
-    Graph g = mp0_graph(*d);
+    Layered g = layered_graph(*d);
     auto nearest = [&](double lat, double lon) {
         int best = -1;
         double bd = 1e18;
         for (size_t v = 0; v < g.pos.size(); ++v) {
-            if (g.adj[v].empty()) continue;
+            if (g.adj[0][v].empty()) continue;
             double dx = (g.pos[v].first - lon * 1e5) * std::cos(lat * 3.14159265358979 / 180.0), dy = g.pos[v].second - lat * 1e5;
             double dd = dx * dx + dy * dy;
             if (dd < bd) { bd = dd; best = static_cast<int>(v); }
@@ -567,8 +667,14 @@ int unitroute_check(int argc, char** argv) {
     };
     int a = nearest(la0, lo0), b = nearest(la1, lo1);
     if (a < 0 || b < 0) { printf("no roads near the points\n"); return 1; }
-    bool plain = search(g, a, b, false), unit = search(g, a, b, true);
-    printf("without the rank cut-off: %s\nwith the unit's rank cut-off (limits 400:400:800:3000): %s\n",
-           plain ? "route found" : "no route", unit ? "route found" : "NO ROUTE (the unit's search runs dry)");
-    return unit ? 0 : 1;
+    bool plain = search(g, a, b, nullptr), every = true;
+    printf("without the rank cut-off: %s\n", plain ? "route found" : "no route");
+    for (int o = 0; o < 3; ++o) {
+        bool f = search(g, a, b, kOptionLimits[o]);
+        every = every && f;
+        printf("%s (limits %lld:%lld:%lld:%lld): %s\n", kOptionNames[o], static_cast<long long>(kOptionLimits[o][0]),
+               static_cast<long long>(kOptionLimits[o][1]), static_cast<long long>(kOptionLimits[o][2]),
+               static_cast<long long>(kOptionLimits[o][3]), f ? "route found" : "NO ROUTE (the unit's search runs dry)");
+    }
+    return every ? 0 : 1;
 }

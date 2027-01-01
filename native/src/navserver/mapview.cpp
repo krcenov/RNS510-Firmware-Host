@@ -20,6 +20,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <sstream>
 #include <thread>
 #include <tuple>
@@ -282,6 +283,8 @@ struct State {
     std::map<int32_t, Shown> shown;   // alternative routes, by route id
     uint64_t shown_version = 0;
     bool dirty = true;
+    std::shared_mutex* map_rw = nullptr;   // the open map's lock (held shared while drawing)
+    uint64_t map_generation = 0;           // +1 each time the map is reopened
     RoadNet* net = nullptr;
     const FeaFile* fea = nullptr;
     Colours colours;          // the theme shown: day or night
@@ -381,6 +384,7 @@ private:
     };
     std::vector<ShownGeometry> shown_;
     uint64_t shown_version_ = 0;
+    uint64_t map_generation_ = 0;   // the map the caches below were filled from
     bool more_ = false;   // tiles left to load: draw again soon
     IDWriteFactory5* dwrite_ = nullptr;
     IWICImagingFactory* wic_ = nullptr;
@@ -484,6 +488,27 @@ void Renderer::run() {
         place();
         auto now = std::chrono::steady_clock::now();
         if (dirty || more_ || now - last > std::chrono::milliseconds(500)) {
+            std::shared_mutex* rw;
+            uint64_t generation;
+            {
+                std::lock_guard<std::mutex> lock(g.m);
+                rw = g.map_rw;
+                generation = g.map_generation;
+            }
+            std::shared_lock<std::shared_mutex> map_lock;
+            if (rw) map_lock = std::shared_lock<std::shared_mutex>(*rw);
+            if (generation != map_generation_) {   // another map: nothing cached from the old one
+                map_generation_ = generation;
+                index_.clear();
+                lru_.clear();
+                fea_index_.clear();
+                fea_lru_.clear();
+                names_.clear();
+                frame_tiles_.clear();
+                frame_parcels_.clear();
+                for (auto& kv : poi_bitmaps_) release(kv.second);
+                poi_bitmaps_.clear();
+            }
             render();
             last = now;
         }
@@ -1343,6 +1368,19 @@ void MapLayer::start(RoadNet* net, const FeaFile* fea, const std::string& map_co
         }
     }
     std::thread([] { Renderer().run(); }).detach();
+}
+
+void MapLayer::map_lock(std::shared_mutex* m) {
+    std::lock_guard<std::mutex> lock(g.m);
+    g.map_rw = m;
+}
+
+void MapLayer::map_changed(const FeaFile* fea) {
+    std::lock_guard<std::mutex> lock(g.m);
+    g.fea = fea;
+    g.poi = nullptr;
+    ++g.map_generation;
+    g.dirty = true;
 }
 
 void MapLayer::pois(const PoiData* data) {

@@ -31,6 +31,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <set>
 #include <string>
 #include <thread>
@@ -51,7 +52,12 @@ using namespace nav;
 
 bool disc_check_wanted(const std::string& settings);   // host.properties disccheck (below)
 bool load_map(const std::string& path, std::string& error);   // (below)
+bool switch_map(const std::string& path, std::string& error);   // (below)
 std::atomic<bool> g_nomap{false};   // no map at all (empty hard disk, no map disc): no database
+// The open map (g_disc, g_addr, g_net, g_fea, g_edb, g_poi): read under a shared lock by the request
+// handlers, statement runs, the map layer's frames and the simulated drive; a change of map (the
+// user continuing with a new DVD, or its eject) reopens it under the exclusive lock.
+std::shared_mutex g_map_rw;
 namespace {
 
 struct Service {
@@ -225,6 +231,7 @@ struct MediaInstall {
                                    // for the firmware's commitCopyDatabase (StartCopyingToHdd)
     bool dvd_in_use = false;       // the inserted disc was chosen as the database (continue with the
                                    // new DVD): navigation runs from it until the copy or an eject
+    bool running_from_dvd = false; // navigation's map is the inserted disc (switch_map), until ejected
     bool hdd_consistent = false;   // emit one NAV_MEDIA_STATE_DB_CONSISTENT (dismisses the download
                                    // screen) before NAV_MEDIA_STATE_DB_IN_USE_BY_NAVI
     std::string dvd_path;          // the map disc in the drive (folder or ISO)
@@ -572,6 +579,17 @@ void notify(int32_t handle, int32_t aspect, const std::string& type, const Value
     for (const auto& hl : to) {
         SessionP s = hl.second.session.lock();
         if (!s) continue;
+        // Aspect ids are numbered per API package (media aspect 2 "info changed" is not the
+        // extensions database's aspect 2): a message goes only to the services whose packages
+        // have it. Sending the media notification down the extensions database's connection made
+        // the HMI drop that connection, and every POI search after a disc change failed.
+        bool ours = false;
+        for (const std::string& p : s->svc->packages) ours = ours || t->name.rfind(p, 0) == 0;
+        if (!ours) {
+            logf("[%s #%d] notify %s: not this service's message (listener %d of aspect %d), not sent\n", s->svc->name, s->conn,
+                 type.c_str(), hl.second.id, aspect);
+            continue;
+        }
         Writer w;
         w.i32(t->message_id);
         w.i32(-1);   // sequence -1: a callback, not an answer (cfc ModelProxy / ListenerTask)
@@ -878,6 +896,21 @@ void start_post_boot_copy() {
 // an HDD-in-use change arrives while a DVD eject is in progress -- and keeps navigation on the HDD
 // map (an empty/NONE notification instead would make it ask for a navigation DVD).
 void eject_dvd_done() {
+    // navigation ran from the disc: back to the hard disk's map -- the disc's copy when it was
+    // installed meanwhile (hdd/navdb.new, complete once it has navdb.id), else the old one
+    std::string hdd_map;
+    bool from_dvd;
+    {
+        std::lock_guard<std::mutex> lock(g_media.m);
+        from_dvd = g_media.running_from_dvd;
+        g_media.running_from_dvd = false;
+        hdd_map = g_media.hdd_dir;
+    }
+    if (from_dvd && !hdd_map.empty()) {
+        std::error_code ec;
+        std::string fresh = hdd_map + ".new", error;
+        switch_map(std::filesystem::exists(std::filesystem::u8path(fresh) / "navdb.id", ec) ? fresh : hdd_map, error);
+    }
     media_info_changed("NAV_MEDIA_TYPE_DVD");   // the drive is empty now
     bool hdd;
     { std::lock_guard<std::mutex> lock(g_media.m); hdd = g_media.hdd_ready; }
@@ -1354,6 +1387,7 @@ void guidance_began(RouteP r) {
         std::string last_street;
         for (;;) {
             std::this_thread::sleep_for(std::chrono::milliseconds(static_cast<int>(dt * 1000)));
+            std::shared_lock<std::shared_mutex> map_lock(g_map_rw);
             double along, heading = 0;
             {
                 std::lock_guard<std::mutex> lock(g_guidance.m);
@@ -1884,6 +1918,26 @@ std::map<std::string, int32_t> g_edb_lists;          // list name ("POI", "Perso
 std::map<int32_t, std::string> g_edb_connections;   // connection -> database name
 std::map<int32_t, EdbStatement> g_edb_statements;
 
+// The POI database was replaced (another map): its list's status listeners (aspect 1,
+// DatabaseListStatusAspect) hear it removed, then added. The HMI's POI controller closes its
+// connection on the first and, on the second, opens a new one and reloads its categories.
+constexpr int32_t kDatabaseListStatusAspect = 1;
+void edb_database_changed() {
+    int32_t list;
+    {
+        std::lock_guard<std::mutex> lock(g_edb_mutex);
+        auto it = g_edb_lists.find("POI");
+        if (it == g_edb_lists.end()) return;   // the HMI has not asked for it yet: it reads the new one
+        list = it->second;
+    }
+    for (const char* reason : {"NAV_LIST_CHANGE_REASON_REMOVE_DB", "NAV_LIST_CHANGE_REASON_ADD_DB"}) {
+        notify(list, kDatabaseListStatusAspect, std::string(kEdb) + "msg.DatabaseListStatusChangedNfy",
+               O(std::string(kEdb) + "msg.DatabaseListStatusChangedNfy",
+                 {{"listId", I(list)}, {"count", I(g_edb.ready() ? 1 : 0)}, {"databaseName", S("POI")}, {"reason", E(reason)}}));
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    }
+}
+
 int32_t edb_list(const std::string& name) {
     std::lock_guard<std::mutex> lock(g_edb_mutex);
     int32_t& h = g_edb_lists[name];
@@ -1917,7 +1971,7 @@ Value edb_result(int32_t statement, int32_t request_id, bool with_ids) {
     }
     std::string rows, error;
     auto t0 = std::chrono::steady_clock::now();
-    bool ok = g_edb.execute(st.name, st.params, st.steps, rows, error);
+    bool ok = g_edb.execute(st.name, st.params, st.steps, rows, error);   // (the caller holds g_map_rw)
     double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     std::string status = ok ? "NAV_STMT_STATUS_FINISHED" : "NAV_STMT_STATUS_ERROR";
     {
@@ -1953,7 +2007,11 @@ void edb_begin(int32_t statement, int32_t request_id, int32_t steps) {
     }
     std::thread([=] {
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
-        Value done = edb_result(statement, request_id, true);
+        Value done;
+        {
+            std::shared_lock<std::shared_mutex> map_lock(g_map_rw);
+            done = edb_result(statement, request_id, true);
+        }
         if (!done.null()) notify(connection, kStatementStatusAspect, std::string(kEdb) + "msg.ExecuteDoneNfy", done);
     }).detach();
 }
@@ -2082,6 +2140,19 @@ const std::map<std::string, Handler>& handlers() {
              logf("media: firmware confirmed the copy to the hard disk\n");
              start_post_boot_copy();
              return Value();
+         }},
+        // the disc selection the firmware may have missed (its media handler asks at run-up): the
+        // disc waiting for the user's answer, compared with the hard disk; none otherwise
+        {"GetSelectMediaReq",
+         [](const Request&) {
+             bool pending;
+             { std::lock_guard<std::mutex> lock(g_media.m); pending = g_media.dvd_in && g_media.insert_pending; }
+             if (!pending)
+                 return O("GetSelectMediaRsp", {{"navMediaSelectMedia", O("NavMediaSelectMedia", {{"navSecondMediaType", E("NAV_MEDIA_TYPE_NONE")}})}});
+             return O("GetSelectMediaRsp",
+                      {{"navMediaSelectMedia", O("NavMediaSelectMedia", {{"navMediaVersionDVD", media_version(g_dvd_info)},
+                                                                         {"navMediaVersionOfSecondMedia", media_version()},
+                                                                         {"navSecondMediaType", E("NAV_MEDIA_TYPE_HDD")}})}});
          }},
         {"GetRequestCopyDatabaseReq",
          [](const Request&) {
@@ -3258,10 +3329,21 @@ void serve_client(SOCKET c, const Service* svc, int conn) {
                 w.i32(handle);
                 g_proto.encode_message(w, *void_rsp, Value(), next_handle);
                 session->send(w);
-                // the engine now uses the new DVD as its database: report it in use, so the firmware
-                // continues to the "install or use the DVD temporarily?" popup
-                { std::lock_guard<std::mutex> lock(g_media.m); g_media.dvd_in_use = true; }
-                std::thread([] { media_info_changed("NAV_MEDIA_TYPE_DVD"); }).detach();
+                // the engine now uses the new DVD as its database -- navigation changes to it -- and
+                // reports it in use, so the firmware continues to the "install or use the DVD
+                // temporarily?" popup. Install then copies it (commitCopyDatabase); "Use DVD" sends
+                // nothing more: navigation already runs from the disc.
+                std::thread([] {
+                    std::string path, error;
+                    { std::lock_guard<std::mutex> lock(g_media.m); path = g_media.dvd_path; }
+                    bool ok = !path.empty() && switch_map(path, error);
+                    {
+                        std::lock_guard<std::mutex> lock(g_media.m);
+                        g_media.dvd_in_use = true;
+                        g_media.running_from_dvd = ok;
+                    }
+                    media_info_changed("NAV_MEDIA_TYPE_DVD");
+                }).detach();
                 continue;
             }
             logf("[%s #%d] UNKNOWN msg id=%d seq=%d listener=%d handle=%d (%d bytes)\n", svc->name, conn, id, seq, listener,
@@ -3275,6 +3357,7 @@ void serve_client(SOCKET c, const Service* svc, int conn) {
         if (hd != handlers().end() && g_nomap && needs_map(name)) hd = handlers().end();   // no database
         if (hd != handlers().end()) {
             try {
+                std::shared_lock<std::shared_mutex> map_lock(g_map_rw);
                 answer = hd->second(Request{fields, handle, name, session});
             } catch (const std::exception& e) {
                 logf("[%s #%d] %s failed: %s\n", svc->name, conn, name.c_str(), e.what());
@@ -3785,7 +3868,14 @@ bool load_map(const std::string& path, std::string& error) {
     if (!g_edb.open(g_disc, error)) logf("extensions database: %s\n", error.c_str());
     bool fea = g_fea.open(g_disc);
     logf("background map (eeuz.fea): %s, %d layers\n", fea ? "read" : "missing", static_cast<int>(g_fea.layers().size()));
-    g_map.start(&g_net, fea ? &g_fea : nullptr, g_map_config, [](const std::string& m) { logf("%s\n", m.c_str()); });
+    static bool map_started = false;
+    if (!map_started) {
+        map_started = true;
+        g_map.map_lock(&g_map_rw);
+        g_map.start(&g_net, fea ? &g_fea : nullptr, g_map_config, [](const std::string& m) { logf("%s\n", m.c_str()); });
+    } else {
+        g_map.map_changed(fea ? &g_fea : nullptr);   // another map in the same layer
+    }
     // The car has no GPS here: it starts at the given position or the default, Sofia. A map that
     // does not reach there (a one-country disc) would leave it off the roads, so no route could
     // start; then the car goes to a road in the middle of the map's network instead.
@@ -3816,6 +3906,51 @@ bool load_map(const std::string& path, std::string& error) {
         }
     }).detach();
     error.clear();
+    return true;
+}
+
+// Navigation changes to another map while running: the user continued with a newly inserted DVD
+// (the engine uses it as its database from then on, whether it is then installed or used
+// temporarily), or ejected the DVD in use (back to the hard disk's map). The map objects are
+// rebuilt from scratch under the exclusive lock, so no request, statement, frame or drive step
+// sees half of either map. Then the HMI is told its POI database went and came back: it closes its
+// connection, opens a new one and reads the categories, icons and partitions again.
+template <class T> void rebuild(T& obj) {
+    obj.~T();
+    new (&obj) T();
+}
+
+bool switch_map(const std::string& path, std::string& error) {
+    logf("map: changing to %s\n", path.c_str());
+    {
+        std::lock_guard<std::mutex> lock(g_guidance.m);   // the firmware ends guidance for a new DVD
+        g_guidance.route = nullptr;
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_spellers_mutex);   // they read the old map's names
+        g_spellers.clear();
+    }
+    bool ok;
+    {
+        std::unique_lock<std::shared_mutex> lock(g_map_rw);
+        g_map.pois(nullptr);
+        rebuild(g_edb);
+        rebuild(g_poi);
+        rebuild(g_fea);
+        rebuild(g_net);
+        rebuild(g_addr);
+        rebuild(g_disc);
+        ok = load_map(path, error);
+    }
+    if (!ok) {
+        logf("map: %s cannot be used: %s\n", path.c_str(), error.c_str());
+        return false;
+    }
+    edb_database_changed();
+    // the car may have moved onto the new map's roads (load_map): the HMI's position and street
+    g_map.car(g_car.lat, g_car.lon, g_car.heading);
+    notify(-1, kMapMatchingPosition, "MapMatchingPositionChangedNfy", O("MapMatchingPositionChangedNfy", {{"position", car_mm_position()}}));
+    notify(-1, kStreetAddress, "StreetAddressChangedNfy", O("StreetAddressChangedNfy", {{"address", car_street_address()}}));
     return true;
 }
 
